@@ -6,6 +6,7 @@ impl ProgramSchedulingConfig {
         self.binding_strategy == ProgramBindingStrategy::KvAware
             || self.pd.reserve_prefill_work
             || self.pd.prefill_recompute_weight != 1
+            || self.pd.max_decode_requests_per_target != 0
     }
 
     pub(crate) fn validate_pd_discovery(&self, dynamic: bool) -> Result<(), String> {
@@ -1855,10 +1856,12 @@ mod tests {
             reserve.pd.reserve_prefill_work = true;
             let mut weight = base.clone();
             weight.pd.prefill_recompute_weight = 8;
+            let mut limit = base.clone();
+            limit.pd.max_decode_requests_per_target = 48;
             let mut kv = base;
             kv.capacity_first_binding = true;
             kv.binding_strategy = ProgramBindingStrategy::KvAware;
-            for program in [reserve, weight, kv] {
+            for program in [reserve, weight, limit, kv] {
                 dynamic.program_scheduling = Some(program);
                 let error = ConfigValidator::validate(&dynamic).unwrap_err();
                 assert!(error.to_string().contains("require static P/D"), "{error}");
