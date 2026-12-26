@@ -53,6 +53,7 @@ use uuid::Uuid;
 mod pd_runtime;
 mod prefill_bypass;
 mod program_decode;
+mod program_prefill;
 use pd_runtime::{AuthorizedTurn, PdStart};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);

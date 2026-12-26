@@ -4,6 +4,8 @@ use crate::program_core::ProgramBindingStrategy;
 impl ProgramSchedulingConfig {
     pub(crate) fn uses_pd_placement(&self) -> bool {
         self.binding_strategy == ProgramBindingStrategy::KvAware
+            || self.pd.reserve_prefill_work
+            || self.pd.prefill_recompute_weight != 1
     }
 
     pub(crate) fn validate_pd_discovery(&self, dynamic: bool) -> Result<(), String> {
@@ -859,6 +861,11 @@ impl ConfigValidator {
                     reason: "PD prefill_kv_high_watermark must be within [0, 1] and prefill_kv_window_seconds must be finite and > 0; a zero watermark disables the guard".to_string(),
                 });
             }
+            if program.pd.prefill_recompute_weight == 0 {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "pd.prefill_recompute_weight must be positive".to_string(),
+                });
+            }
             if pd_mode
                 && (program.binding_only
                     || program.enable_batch_gain_admission
@@ -1229,6 +1236,45 @@ mod tests {
             Some("/definitely/missing/prediction-profile.json".to_string());
 
         assert!(ConfigValidator::validate_program_scheduling(&config).is_ok());
+    }
+
+    #[test]
+    fn queued_prefill_defaults_off_and_requires_a_positive_weight() {
+        let defaults = ProgramSchedulingConfig::default();
+        assert!(!defaults.pd.reserve_prefill_work);
+        assert_eq!(defaults.pd.prefill_recompute_weight, 1);
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), Some(8081))],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::Random,
+        );
+        let program = serde_json::from_str::<ProgramSchedulingConfig>(
+            r#"{
+            "token_capacity_per_dp_rank": 100000,
+            "enable_batch_gain_admission": false,
+            "pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}
+        }"#,
+        )
+        .unwrap();
+        assert!(program.pd.reserve_prefill_work);
+        assert_eq!(program.pd.prefill_recompute_weight, 8);
+        config.program_scheduling = Some(program);
+        ConfigValidator::validate(&config).unwrap();
+        config
+            .program_scheduling
+            .as_mut()
+            .unwrap()
+            .pd
+            .prefill_recompute_weight = 0;
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("prefill_recompute_weight"));
     }
 
     #[test]
@@ -1778,6 +1824,46 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn program_pd_placement_requires_static_workers() {
+        let mut k8s = pd_config_with_static_kv_sources();
+        k8s.pd_kv_event_sources.clear();
+        let mut zmq = k8s.clone();
+        zmq.mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: Some("127.0.0.1:36367".into()),
+        };
+        k8s.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            prefill_selector: [("role".into(), "prefill".into())].into(),
+            ..Default::default()
+        });
+        for mut dynamic in [zmq, k8s] {
+            let base: ProgramSchedulingConfig = serde_json::from_value(serde_json::json!({
+                "token_capacity_per_dp_rank": 4096,
+                "enable_batch_gain_admission": false
+            }))
+            .unwrap();
+            dynamic.program_scheduling = Some(base.clone());
+            ConfigValidator::validate(&dynamic).unwrap();
+            let mut reserve = base.clone();
+            reserve.pd.reserve_prefill_work = true;
+            let mut weight = base.clone();
+            weight.pd.prefill_recompute_weight = 8;
+            let mut kv = base;
+            kv.capacity_first_binding = true;
+            kv.binding_strategy = ProgramBindingStrategy::KvAware;
+            for program in [reserve, weight, kv] {
+                dynamic.program_scheduling = Some(program);
+                let error = ConfigValidator::validate(&dynamic).unwrap_err();
+                assert!(error.to_string().contains("require static P/D"), "{error}");
+            }
+        }
     }
 
     #[test]

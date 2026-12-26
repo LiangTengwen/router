@@ -287,6 +287,10 @@ pub struct PdProgramSchedulingConfig {
     pub kv_events: bool,
     pub kv_hash_mode: String,
     pub max_prefill_requests_per_target: usize,
+    /// Make queued Program P work visible to both Native and Program selection.
+    pub reserve_prefill_work: bool,
+    /// Ranking multiplier only. The ledger always charges actual token estimates.
+    pub prefill_recompute_weight: u32,
     /// Enable a bounded, explicit Acting TTL.
     pub explicit_ttl: bool,
     /// Continue to fit the existing Acting TTL for cold P/D turns.
@@ -363,6 +367,8 @@ impl Default for PdProgramSchedulingConfig {
             kv_events: false,
             kv_hash_mode: "sha256".to_string(),
             max_prefill_requests_per_target: 1,
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
             explicit_ttl: false,
             progress_ttl: false,
             exclusive_capacity_accounting: true,
