@@ -564,6 +564,24 @@ fn global_queue_yields_one_segment_only_when_a_new_head_can_use_the_seat() {
     }
 }
 
+#[test]
+fn running_counts_follow_worker_order_and_expire_with_the_sample() {
+    let ledger = ledger();
+    add_second_rank(&ledger);
+    let mut stale = observation(0., 21);
+    stale.target_id = "rank-1".into();
+    stale.dp_rank = Some(1);
+    stale.observed_at -= ledger.config.metrics_interval * 4;
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0), target(1)]),
+        [observation(0., 20), stale],
+    );
+    assert_eq!(
+        ledger.running_requests(["rank-1", "rank-0", "missing"].into_iter()),
+        [0, 20, 0]
+    );
+}
+
 fn reserve_two_rounds(ledger: &Admission) {
     let window = ledger.config.progress_ttl.stats_window_size;
     let mut state = ledger.state.lock();

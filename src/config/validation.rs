@@ -1,6 +1,19 @@
 use super::*;
 use crate::program_core::ProgramBindingStrategy;
 
+impl ProgramSchedulingConfig {
+    pub(crate) fn uses_pd_placement(&self) -> bool {
+        self.binding_strategy == ProgramBindingStrategy::KvAware
+    }
+
+    pub(crate) fn validate_pd_discovery(&self, dynamic: bool) -> Result<(), String> {
+        if dynamic && self.uses_pd_placement() {
+            return Err("KV-aware Program placement, Prefill work accounting and Decode limits require static P/D workers".into());
+        }
+        Ok(())
+    }
+}
+
 /// Configuration validator
 pub struct ConfigValidator;
 
@@ -767,6 +780,18 @@ impl ConfigValidator {
 
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        // Check whether vLLM supplies the P/D worker list dynamically.
+        let has_vllm_discovery = matches!(
+            &config.mode,
+            RoutingMode::VllmPrefillDecode {
+                discovery_address: Some(_),
+                ..
+            }
+        );
+        // Either K8s or vLLM discovery can supply the worker list.
+        let has_service_discovery =
+            config.discovery.as_ref().is_some_and(|d| d.enabled) || has_vllm_discovery;
+
         if let Some(program) = &config.program_scheduling {
             let pd_mode = matches!(config.mode, RoutingMode::VllmPrefillDecode { .. });
             if (!matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode)
@@ -775,6 +800,20 @@ impl ConfigValidator {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "Program scheduling requires regular HTTP mode or vLLM PD HTTP mode"
                         .to_string(),
+                });
+            }
+            program
+                .validate_pd_discovery(config.enable_igw || (pd_mode && has_service_discovery))
+                .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
+            if program.binding_strategy == ProgramBindingStrategy::KvAware
+                && !matches!(
+                    config.mode.get_decode_policy(&config.policy),
+                    PolicyConfig::KvAware { .. }
+                )
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "kv_aware Program binding requires a kv_aware regular or Decode policy"
+                        .into(),
                 });
             }
             if pd_mode && program.prediction_profile.mode == PredictionMode::Active {
@@ -842,18 +881,6 @@ impl ConfigValidator {
         }
 
         crate::kv_index::config::validate_regular_sources(config)?;
-
-        // Check whether vLLM supplies the P/D worker list dynamically.
-        let has_vllm_discovery = matches!(
-            &config.mode,
-            RoutingMode::VllmPrefillDecode {
-                discovery_address: Some(_),
-                ..
-            }
-        );
-        // Either K8s or vLLM discovery can supply the worker list.
-        let has_service_discovery =
-            config.discovery.as_ref().is_some_and(|d| d.enabled) || has_vllm_discovery;
 
         // Only validate worker counts if service discovery is disabled
         if !has_service_discovery {
@@ -1782,6 +1809,36 @@ mod tests {
 
         let static_only = RouterConfig::new(pd_mode(None), PolicyConfig::Random);
         assert!(ConfigValidator::validate(&static_only).is_ok());
+    }
+
+    #[test]
+    fn kv_program_binding_requires_a_compatible_placement_index() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["grpc://worker:50051".into()],
+            },
+            PolicyConfig::RoundRobin,
+        );
+        config.program_scheduling = Some(
+            serde_json::from_value(serde_json::json!({
+                "capacity_first_binding": true, "binding_strategy": "kv_aware"
+            }))
+            .unwrap(),
+        );
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("kv_aware Program binding"));
+        config.policy = pd_config_with_static_kv_sources().policy;
+        ConfigValidator::validate(&config).unwrap();
+
+        config.enable_igw = true;
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("require static P/D"));
+        config.program_scheduling = Some(ProgramSchedulingConfig::default());
+        ConfigValidator::validate(&config).unwrap();
     }
 
     #[test]

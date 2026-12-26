@@ -91,6 +91,21 @@ A retained Decode seat also passes the growth check before replacing its
 previous budget. A shorter turn cannot release KV still reported by the engine.
 Set `capacity_first_binding` to `false` and use a legacy strategy to restore binding before queuing.
 
+For KV-based initial placement, set `capacity_first_binding` to `true`,
+`binding_strategy` to `kv_aware` and the regular worker policy to `kv_aware`.
+If no eligible rank can reuse any tokens, the Router chooses the rank with
+the fewest active requests, breaking ties by remaining Prefill tokens.
+A rank's active count is the larger of the gateway's in-flight count and
+the worker's latest fresh running count. With reusable KV, the score is
+remaining Prefill work plus new Prefill work, multiplied by the active
+count after the new request joins.
+The gRPC frontend supplies the exact
+post-truncation IDs that dispatch will send. HTTP reuses the per-worker input
+preparation result. A recommendation takes no worker load and fails closed
+if the scoring snapshot contains a replaced worker. Changing the transport
+preserves the Program key and both scheduling switches.
+
+
 ```bash
 curl -fsS http://127.0.0.1:3001/health
 curl -fsS http://127.0.0.1:3001/scheduling/diagnostics | python -m json.tool
@@ -114,7 +129,7 @@ All fields below belong to `program_scheduling`. Values omitted from the JSON ob
 | `resume_order` | `mru` | Orders ordinary Rank-local resume candidates within the same force-resume, request-priority, and segment-yield tier. Supported values are `mru` and `fcfs`; cross-Rank resume is always FCFS. |
 | `cross_rank_headroom_ratio` | `1.2` | Controls cross-Rank migration conservatism. A destination must have at least the source Rank's free capacity plus this multiple of the Program's complete estimated context. It has no effect when `global_queue` is `false`. |
 | `capacity_first_binding` | `false` | Set to `true` to rank only targets that can admit the front turn. Incompatible with `binding_only`. |
-| `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, and `cache_aware`; it does not replace admission or resume decisions. |
+| `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, and `kv_aware`. The last option requires `capacity_first_binding` and prepared KV inputs for KV scoring. |
 | `hash_virtual_nodes` | `160` | Sets the number of virtual nodes used by `consistent_hash` initial binding. It has no effect on the other binding strategies. |
 | `token_capacity_per_dp_rank` | `null` | Supplies the logical KV-token capacity of each concrete DP Rank. A value enables token-based admission, growth reserve, capacity repair, and cross-Rank headroom checks; `null` falls back to the Program-count guard. `reasoning_token_balance` requires this value. The deprecated input alias `token_capacity_per_target` is accepted but is never emitted when the configuration is serialized. |
 | `token_count_mode` | `exact` | Apply available prepared counts after matching Engine settlements, otherwise estimate. `estimated` is a supported compatibility override, not deprecated. `shadow` is an advanced diagnostic that keeps estimated decisions and records prepared counterfactuals even after verification. See [Input-token facts](#input-token-facts). |
@@ -292,7 +307,7 @@ If Engine prompt usage is absent or zero, settlement records `vllm_router_agent_
 
 Operational note: the `estimated` compatibility mode does not guarantee optimal scheduling performance. The tight-capacity E2E run showed estimated token facts plus Program scheduling can be **slower than no Program scheduling at all** (762.5 s vs 340.0 s wall) because false denials and forced resumes thrash; exact facts were faster than both (240.0 s). Measure under the deployment's token budget. Shadow can optionally quantify counterfactual decisions while retaining the estimator, but it is not a performance fallback or a required step before exact mode.
 
-Scope: the exact facts are an input to the Program scheduling algorithm only. They feed Program admission, context growth/occupancy accounting, Progress-TTL cost, Program binding/migration inputs, and the diagnostics above; they do not change KV-aware routing, DP routing, or the PD-disaggregated router, and the PD-disaggregated Program adapter (`pd_program_adapter`) still admits with the byte estimator. This PR therefore targets the colocated Program path (the regular router).
+These settings govern colocated Program admission, context accounting, Progress-TTL cost, binding, migration and diagnostics. [P/D scheduling](pd-program-scheduling.md) counts prepared gRPC token IDs after truncation and explicit HTTP completion token IDs directly. Other HTTP P/D requests use the byte estimator.
 
 Diagnostics expose the effective `token_count_mode`, `token_count_verification_settlements`, the model-pool and endpoint allowlists, the current revoked and verified fingerprint counts (excluding fingerprints still in probation), and per-pool saturation (`saturated_model_pools`), so an operator can see why exact mode fell back. Saturation also sets `vllm_router_agent_aware_context_token_pool_saturated{model_pool}` and the current revoked count is exported as `vllm_router_agent_aware_context_token_revoked_fingerprints`.
 
