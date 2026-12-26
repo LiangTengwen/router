@@ -184,13 +184,14 @@ impl WorkerRegistry {
         let mut slots = self.mutation_lock.lock();
         if check_rank_overlap && !workers.is_empty() {
             let current = self.get_all();
-            let conflicts = overlapping_ranks(
-                current
-                    .iter()
-                    .chain(workers)
-                    .filter(|w| w.worker_type() != WorkerType::Regular)
-                    .map(|w| (w.base_url(), w.dp_rank())),
-            );
+            let pool = current
+                .iter()
+                .chain(workers)
+                .filter(|w| w.worker_type() != WorkerType::Regular);
+            crate::backend::classify_worker_urls(
+                &pool.clone().map(|w| w.url().to_owned()).collect::<Vec<_>>(),
+            )?;
+            let conflicts = overlapping_ranks(pool.map(|w| (w.base_url(), w.dp_rank())));
             if let Some(worker) = workers
                 .iter()
                 .find(|w| conflicts.contains(&pd_base_url(w.base_url())))
@@ -1141,7 +1142,7 @@ mod tests {
         worker.record_outcome(false);
         worker.record_policy_decision("kv_aware");
         let discovered = BasicWorker::new("http://discovered".into(), WorkerType::Decode)
-            .with_discovery_metrics();
+            .with_discovery(std::sync::Weak::<[u8; 0]>::new());
         discovered.record_policy_decision("kv_aware");
         discovered.record_outcome(true);
         assert!(handle

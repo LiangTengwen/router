@@ -6,7 +6,7 @@ use super::pd_types::{
     Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager, PdPrefillInput,
     PdRequestContext,
 };
-use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
+use crate::backend::preprocess::{prepare_worker_token_inputs, HttpTokenInput};
 use crate::config::ProgramSchedulingConfig;
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
@@ -139,11 +139,20 @@ async fn program_worker_labels(
     client: &Client,
     url: &str,
     api_key: Option<&str>,
+    role: &WorkerType,
     program: Option<&ProgramSchedulingConfig>,
+    dp_size: usize,
 ) -> Result<HashMap<String, String>, String> {
-    if crate::backend::is_grpc_url(url)
-        || program.is_none_or(|p| !p.capacity_first_binding && !p.uses_pd_placement())
-    {
+    let Some(program) = program else {
+        return Ok(HashMap::new());
+    };
+    if crate::backend::is_grpc_url(url) {
+        let labels =
+            crate::backend::control::validate_grpc_program_worker(url, api_key, dp_size).await?;
+        program.validate_pd_metrics_url(url, matches!(role, WorkerType::Prefill { .. }))?;
+        return Ok(labels);
+    }
+    if !program.capacity_first_binding && !program.uses_pd_placement() {
         return Ok(HashMap::new());
     }
     // Only the new static placement path may render a prompt on multiple
@@ -236,27 +245,19 @@ impl PdRouterBase {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<HttpTokenInput, &'static str>> {
-        let bases = workers
-            .iter()
-            .map(|worker| worker.base_url().to_owned())
-            .collect::<Vec<_>>();
-        match router_prompts {
-            Some(prompts) => router_token_inputs(bases, request, prompts),
-            None => {
-                prepare_http_token_inputs(
-                    &self.client,
-                    bases,
-                    &|_| true,
-                    request,
-                    route,
-                    headers,
-                    self.api_key.as_deref(),
-                    self.prefix_preparation_timeout,
-                    false,
-                )
-                .await
-            }
-        }
+        prepare_worker_token_inputs(
+            &self.client,
+            Some(&self.worker_registry),
+            workers,
+            request,
+            route,
+            headers,
+            self.api_key.as_deref(),
+            self.prefix_preparation_timeout,
+            false,
+            router_prompts,
+        )
+        .await
     }
 
     /// Whether the shared KV state is needed at all: it exists for whichever
@@ -587,7 +588,9 @@ impl PdRouterBase {
             &self.client,
             &url,
             self.probe_key(&url),
+            &worker_type,
             self.program_scheduling.as_deref(),
+            self.dp_size,
         )
         .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
@@ -611,7 +614,7 @@ impl PdRouterBase {
         }
         self.worker_registry
             .register_pd_batch(&workers, self.program_scheduling.is_some())
-            .map_err(|_| PDRouterError::WorkerAlreadyExists { url: url.clone() })?;
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
         info!(
             "Added {} server {} as {} worker(s)",
@@ -919,9 +922,15 @@ impl PdRouterBase {
             .map(|(url, worker_type)| {
                 let key = worker_auth.key_for(url);
                 async move {
-                    let labels =
-                        program_worker_labels(&ctx.client, url, key.as_deref(), program_scheduling)
-                            .await?;
+                    let labels = program_worker_labels(
+                        &ctx.client,
+                        url,
+                        key.as_deref(),
+                        &worker_type,
+                        program_scheduling,
+                        fallback_dp_size,
+                    )
+                    .await?;
                     Ok::<_, String>((url, worker_type, key, labels))
                 }
             });
@@ -1030,7 +1039,7 @@ impl PdRouterBase {
                         .is_some()
                         .then(|| decode_policy.clone()),
                     ctx.router_config.kv_event_strict_recovery,
-                    ctx.router_config.program_scheduling.is_none(),
+                    ctx.router_config.allows_hybrid_pd_sources(),
                     ctx.router_config.epd.is_none(),
                 )
                 .await,
@@ -1640,6 +1649,24 @@ mod tests {
         let worker = BasicWorker::new(url, worker_type);
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    #[tokio::test]
+    async fn mixed_program_transport_is_a_configuration_error() {
+        let (url, server, _) = start_admin_auth_mock_server(None).await;
+        let mut router = create_test_pd_router();
+        router.program_scheduling = Some(Arc::default());
+        router.worker_registry.register(Arc::new(BasicWorker::new(
+            "grpc://d:50051".into(),
+            WorkerType::Decode,
+        )));
+        let error = router.add_prefill_server(url, None).await.unwrap_err();
+        server.abort();
+        assert!(
+            error.to_string().contains("mixed worker schemes"),
+            "{error}"
+        );
+        assert!(router.worker_registry.get_prefill_workers().is_empty());
     }
 
     #[tokio::test]
