@@ -52,6 +52,7 @@ use uuid::Uuid;
 
 mod pd_runtime;
 mod prefill_bypass;
+mod program_decode;
 use pd_runtime::{AuthorizedTurn, PdStart};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
@@ -1457,11 +1458,59 @@ impl VllmPDRouter {
         })
     }
 
-    /// One Program turn: the scheduler binds D, P is selected per turn, and P
-    /// capacity is bounded per target before dispatch.
-    ///
-    /// `None` means the request is not a Program turn after all, so the caller
-    /// must fall back to native PD routing.
+    /// Both transports bind D before choosing P. Only gRPC already has the
+    /// exact prompt IDs that will be sent to the engine.
+    async fn acquire_program_turn<'a>(
+        &self,
+        runtime: &'a PdProgramRuntime,
+        headers: Option<&HeaderMap>,
+        request: &Value,
+        path: &str,
+        prompts: Option<&Arc<[Vec<u32>]>>,
+    ) -> Result<Option<AuthorizedTurn<'a>>, crate::program_core::ScheduleError> {
+        let discovery = prompts.is_none() && self.runtime.use_discovery;
+        let decode_targets = pd_program_adapter::decode_targets(
+            &self.runtime.pd_router.worker_registry,
+            &self.runtime.service_registry,
+            discovery,
+            self.runtime.intra_node_data_parallel_size,
+        );
+        // Discovery registrations have no model labels or WorkerRegistry entries.
+        let eligibility = (!discovery).then(|| {
+            Arc::new(program_decode::ProgramEligibility::new(
+                &self.runtime,
+                request,
+                prompts.is_some(),
+            )) as Arc<dyn crate::program_core::binding::ProgramTargetEligibility>
+        });
+        let scorer = program_decode::ProgramDecode {
+            runtime: &self.runtime,
+            headers,
+            request,
+            path,
+            prompts,
+        };
+        let completion = runtime
+            .acquire(
+                headers,
+                request,
+                path,
+                (&decode_targets, eligibility),
+                prompts.map(AsRef::as_ref),
+                runtime
+                    .scheduler
+                    .uses_kv_aware_binding()
+                    .then_some(&scorer as &dyn crate::program_core::SessionRankScorer),
+            )
+            .await?;
+        Ok(completion.map(|completion| AuthorizedTurn {
+            runtime: &runtime.execution,
+            completion,
+            decode_targets,
+            streaming: request["stream"] == true,
+        }))
+    }
+
     async fn process_program_request(
         &self,
         request: Value,
@@ -1469,41 +1518,12 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
     ) -> Option<Response> {
         let runtime = self.program_runtime.as_ref()?;
-        let streaming = request
-            .get("stream")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let decode_targets = if self.runtime.use_discovery {
-            pd_program_adapter::discovered_decode_instances(
-                &self.runtime.service_registry,
-                self.runtime.intra_node_data_parallel_size,
-            )
-            .iter()
-            .map(|(address, _)| pd_program_adapter::discovered_target(address))
-            .collect::<Vec<_>>()
-        } else {
-            self.runtime
-                .pd_router
-                .worker_registry
-                .get_decode_workers()
-                .into_iter()
-                .filter(|worker| worker.is_available())
-                .map(|worker| pd_program_adapter::worker_target(&worker))
-                .collect::<Vec<_>>()
-        };
-        let completion = match runtime
-            .acquire(headers, &request, path, &decode_targets)
+        let turn = match self
+            .acquire_program_turn(runtime, headers, &request, path, None)
             .await
         {
-            Ok(Some(completion)) => completion,
-            Ok(None) => return None,
+            Ok(turn) => turn?,
             Err(error) => return Some(pd_program_adapter::error_response(error)),
-        };
-        let turn = AuthorizedTurn {
-            runtime: &runtime.execution,
-            completion,
-            decode_targets,
-            streaming,
         };
         Some(
             self.runtime
@@ -1525,11 +1545,8 @@ impl PdRuntime {
         }
         self.pd_router
             .worker_registry
-            .get_decode_workers()
-            .into_iter()
-            .find(|worker| {
-                worker.is_available() && pd_program_adapter::worker_target(worker).id == target_id
-            })
+            .get_by_url(target_id)
+            .filter(|worker| worker.worker_type() == WorkerType::Decode && worker.is_available())
     }
 
     /// P candidates as `(admission id, worker)`. Discovered registrations stay
@@ -1562,6 +1579,8 @@ impl PdRuntime {
 
     /// P is chosen anew for every admitted turn so D continuity cannot pin a
     /// prefill worker.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn select_program_prefill(
         &self,
         candidates: &[ProgramPrefillCandidate],
@@ -1583,12 +1602,7 @@ impl PdRuntime {
             .map(|(id, worker)| (id, worker, trace))
     }
 
-    /// The single place Program turns ask the prefill policy for an index.
-    ///
-    /// Warm-remote and cold dispatch share it so a turn consumes exactly one
-    /// selection and both paths feed the policy the same inputs: the prompt or
-    /// cache routing key when the policy reads the request, and the request
-    /// headers when it needs affinity.
+    /// Legacy HTTP selection uses shared request counts without reserving work.
     fn select_program_prefill_index(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -1600,14 +1614,25 @@ impl PdRuntime {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
-        // Discovery builds a new worker object every turn, so its local load
-        // counter starts at zero. Sample the shared prefill occupancy that
-        // `admit_bound` already charges, and hand the policy that view. Static
-        // workers already report the same count. It is a read, not a
-        // reservation: two concurrent turns can see the same load before either
-        // is charged. The unit is request count; unlike `select_stage`, Program
-        // does not rank kv_aware prefill by tokens.
+        // Discovery rebuilds worker objects each turn, so their local counters start at zero.
         let loads = self.pd_router.pd_load.prefill_loads(workers);
+        let (request_text, policy_headers) =
+            Self::program_policy_inputs(policy.as_ref(), request, path, headers);
+        pd::select_prefill(
+            policy.as_ref(),
+            workers,
+            &loads,
+            request_text.as_deref(),
+            policy_headers.as_ref(),
+        )
+    }
+
+    fn program_policy_inputs(
+        policy: &dyn LoadBalancingPolicy,
+        request: &Value,
+        path: &str,
+        headers: Option<&HeaderMap>,
+    ) -> (Option<String>, Option<crate::policies::RequestHeaders>) {
         let request_text = if policy.needs_cache_routing_key() {
             Some(crate::protocols::spec::cache_routing::for_route(
                 request, path,
@@ -1620,18 +1645,33 @@ impl PdRuntime {
         let policy_headers = policy
             .needs_headers()
             .then(|| header_utils::to_policy_headers(headers).unwrap_or_default());
-        pd::select_prefill(
-            policy.as_ref(),
-            workers,
-            &loads,
-            request_text.as_deref(),
-            policy_headers.as_ref(),
-        )
+        (request_text, policy_headers)
     }
 
-    /// Resolve the bound endpoints after a capacity wait. Static pools only
-    /// accept the exact registrations scored; discovery rebuilds fresh worker
-    /// handles for the still-registered target IDs.
+    /// Discovery rebuilds worker objects on lookup. Snapshot the registration
+    /// owners before selection. Heartbeats keep them alive, replacements do not.
+    fn discovery_program_guard(&self, decode_id: &str) -> impl Fn(&str) -> bool {
+        let prefill = self
+            .service_registry
+            .registrations(ServiceType::Prefill)
+            .into_iter()
+            .map(|(url, owner, _)| (pd_program_adapter::discovered_target(&url).id, owner))
+            .collect::<HashMap<_, _>>();
+        let decode = pd_program_adapter::decode_registration_owners(
+            &self.service_registry,
+            self.intra_node_data_parallel_size,
+        )
+        .remove(decode_id);
+        move |prefill_id| {
+            prefill
+                .get(prefill_id)
+                .zip(decode.as_ref())
+                .is_some_and(|(p, d)| p.strong_count() > 0 && d.strong_count() > 0)
+        }
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn live_program_targets(
         &self,
         prefill_id: &str,
@@ -1639,31 +1679,14 @@ impl PdRuntime {
         prefill_worker: &Arc<dyn Worker>,
         decode_worker: &Arc<dyn Worker>,
     ) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>)> {
-        if self.use_discovery {
-            let selected_registrations = self
-                .service_registry
-                .get_instance_snapshots(ServiceType::Prefill)
-                .into_iter()
-                .filter(|(address, _, _)| {
-                    pd_program_adapter::discovered_target(address).id == prefill_id
-                })
-                .collect();
-            let prefill = self
-                .discovery_candidates(selected_registrations, ServiceType::Prefill)
-                .ok()?
-                .into_iter()
-                .find(|worker| worker.url() == prefill_worker.url() && worker.is_available())?;
-            let decode = self.program_decode_worker(decode_id)?;
-            return Some((prefill, decode));
-        }
         if !prefill_worker.is_available() || !decode_worker.is_available() {
             return None;
         }
         let registry = &self.pd_router.worker_registry;
         (registry.is_current(prefill_worker)
             && registry.is_current(decode_worker)
-            && pd_program_adapter::worker_target(prefill_worker).id == prefill_id
-            && pd_program_adapter::worker_target(decode_worker).id == decode_id)
+            && prefill_worker.url() == prefill_id
+            && decode_worker.url() == decode_id)
             .then(|| (prefill_worker.clone(), decode_worker.clone()))
     }
 }
@@ -1868,6 +1891,17 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        if let Some(program) = &ctx.router_config.program_scheduling {
+            program.validate_pd_discovery(
+                discovery_address.is_some()
+                    || ctx.router_config.enable_igw
+                    || ctx
+                        .router_config
+                        .discovery
+                        .as_ref()
+                        .is_some_and(|d| d.enabled),
+            )?;
+        }
         // Carries the configured request/connect timeouts; a bare
         // reqwest::Client::new() would let a stalled encoder hold the
         // request and its concurrency permit indefinitely.
@@ -2621,16 +2655,18 @@ mod tests {
             );
         };
         register("d:8000@1", 2);
-        let (prefill_id, prefill) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
+        let (prefill_id, _) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
         let decode_id = pd_program_adapter::discovered_target("d:8000@1").id;
-        let decode = runtime.program_decode_worker(&decode_id).unwrap();
-        let live = || runtime.live_program_targets(&prefill_id, &decode_id, &prefill, &decode);
-        assert!(live().is_some());
+        let live = runtime.discovery_program_guard(&decode_id);
+        assert!(live(&prefill_id));
+        register("d:8000@1", 2);
+        assert!(!live(&prefill_id), "same URL, different registration");
+        let live = runtime.discovery_program_guard(&decode_id);
 
         // The same pinned address now reports a smaller DP size than the router default.
         register("d:8000@1", 1);
         register("other:8000@0", 1);
-        assert!(live().is_none(), "the admitted rank no longer exists");
+        assert!(!live(&prefill_id), "the admitted rank no longer exists");
         assert_eq!(
             pd_program_adapter::discovered_decode_instances(registry, 2),
             [("other:8000@0".to_owned(), "d-zmq".to_owned())]
@@ -2655,9 +2691,9 @@ mod tests {
             "decode-zmq".into(),
             ServiceType::Decode,
         );
-        let (prefill_id, prefill) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
+        let (prefill_id, _) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
         let decode_id = pd_program_adapter::discovered_target("decode:8000").id;
-        let decode = runtime.program_decode_worker(&decode_id).unwrap();
+        let live = runtime.discovery_program_guard(&decode_id);
 
         // The pool changes after selection while the turn waits for a permit.
         registry.register_service(
@@ -2666,20 +2702,17 @@ mod tests {
             ServiceType::Prefill,
         );
         assert!(runtime.program_prefill_candidates().is_err());
-        let (live_prefill, live_decode) = runtime
-            .live_program_targets(&prefill_id, &decode_id, &prefill, &decode)
-            .expect("an unrelated invalid rank must not reject the selected pair");
-        assert_eq!(live_prefill.url(), prefill.url());
-        assert_eq!(live_decode.url(), decode.url());
+        assert!(
+            live(&prefill_id),
+            "an unrelated invalid rank must not reject the selected pair"
+        );
 
         registry.register_service(
             "prefill:8000@1".into(),
             "prefill-zmq".into(),
             ServiceType::Prefill,
         );
-        assert!(runtime
-            .live_program_targets(&prefill_id, &decode_id, &prefill, &decode)
-            .is_none());
+        assert!(!live(&prefill_id));
     }
 
     #[tokio::test]

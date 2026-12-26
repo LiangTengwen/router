@@ -6,8 +6,8 @@
 use super::runtime::RuntimeProgramViewRef;
 use super::scheduler_admission::CapacityDemand;
 use super::scheduler_state::{
-    CapacityAccountingSource, PrefillPressure, ProgramDecisionState, ProgramSchedulerState,
-    RankObservationState,
+    CapacityAccountingSource, ObservationSource, PrefillPressure, ProgramDecisionState,
+    ProgramSchedulerState, RankObservationState,
 };
 use super::{
     BackendObservation, ContextTokens, ProgramBindingCandidate, ProgramIdentity, ProgramRef,
@@ -98,7 +98,7 @@ impl Admission {
 
     /// Exact attempt fence shared with the PD response/candidate adapter.
     pub fn dispatch_is_current(&self, dispatch: &super::ProgramDispatch) -> bool {
-        self.state.lock().runtime.is_live_attempt(dispatch)
+        self.state.lock().dispatch_is_current(dispatch)
     }
 
     /// Snapshot worker-reported concurrency after any asynchronous input preparation.
@@ -124,7 +124,7 @@ impl Admission {
     pub fn pd_rank_load(&self, target: &str) -> Option<usize> {
         let state = self.state.lock();
         let observation = state.observations.get(target)?;
-        if observation.observed_at?.elapsed()
+        if observation.current_sample_at()?.elapsed()
             > self
                 .config
                 .metrics_interval
@@ -139,7 +139,7 @@ impl Admission {
     pub fn pd_rank_kv_usage(&self, target: &str) -> Option<f64> {
         let state = self.state.lock();
         let observation = state.observations.get(target)?;
-        if observation.observed_at?.elapsed()
+        if observation.current_sample_at()?.elapsed()
             > self
                 .config
                 .metrics_interval
@@ -322,7 +322,12 @@ impl Admission {
             let Some(checkpoint) = epoch.checkpoints.get(&raw.target_id) else {
                 continue;
             };
-            if !state.targets.contains_key(&target_id) {
+            if !state.targets.contains_key(&target_id)
+                || checkpoint
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| !(source.0)())
+            {
                 continue;
             }
             if raw
@@ -392,6 +397,7 @@ impl Admission {
             {
                 observation.protect_reservations();
             }
+            observation.source = checkpoint.source.clone();
             observation.observed_at = Some(raw.observed_at);
             let estimated_active_program_tokens = observation.estimated_active_program_tokens;
             let active_program_token_delta = observation.active_program_token_delta;
@@ -627,7 +633,7 @@ impl Admission {
         observation: &RankObservationState,
         now: Instant,
     ) -> bool {
-        observation.observed_at.is_some_and(|observed_at| {
+        observation.current_sample_at().is_some_and(|observed_at| {
             now.saturating_duration_since(observed_at)
                 <= self.config.metrics_interval.saturating_mul(3)
         })
@@ -641,7 +647,7 @@ impl Admission {
         let Some(observation) = observation else {
             return CapacityAccountingSource::RouterLedgerMissingObservation;
         };
-        let Some(observed_at) = observation.observed_at else {
+        let Some(observed_at) = observation.current_sample_at() else {
             return CapacityAccountingSource::RouterLedgerMissingObservation;
         };
         if now.saturating_duration_since(observed_at)
@@ -928,8 +934,24 @@ pub struct BackendObservationEpoch {
     checkpoints: HashMap<String, ObservationCheckpoint>,
 }
 
+impl BackendObservationEpoch {
+    /// Bind both the in-flight scrape and its cached sample to the exact
+    /// registration. A rank lost before collection is excluded for this round.
+    pub(crate) fn guard_sources<F: Fn() -> bool + Send + Sync + 'static>(
+        &mut self,
+        mut capture: impl FnMut(&str) -> Option<F>,
+    ) {
+        self.checkpoints.retain(|id, checkpoint| {
+            checkpoint.source =
+                capture(id).map(|check| ObservationSource(std::sync::Arc::new(check)));
+            checkpoint.source.is_some()
+        });
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ObservationCheckpoint {
+    source: Option<ObservationSource>,
     ledger_checkpoint: f64,
     reservation_revision: u64,
     active_reasoning_programs: usize,

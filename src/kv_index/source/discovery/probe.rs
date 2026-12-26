@@ -953,6 +953,7 @@ pub(crate) async fn served_model_labels(
     {
         aliases.extend(info.served_model_aliases);
     }
+    aliases.retain(|name| !name.contains(',') && !name.trim().is_empty());
     if !aliases.is_empty() {
         aliases.sort_unstable();
         aliases.dedup();
@@ -974,15 +975,17 @@ fn served_base_model_ids(body: &serde_json::Value) -> impl Iterator<Item = &str>
 
 /// Names this worker serves as base models: the model it registered plus
 /// the `--served-model-name` aliases the engine reported, when known.
-fn worker_base_model_names(worker: &dyn Worker) -> impl Iterator<Item = &str> {
-    std::iter::once(worker.model_id()).chain(
-        worker
-            .metadata()
-            .labels
-            .get("served_model_aliases")
-            .into_iter()
-            .flat_map(|aliases| aliases.split(',').filter(|alias| !alias.is_empty())),
-    )
+pub(crate) fn worker_base_model_names(worker: &dyn Worker) -> impl Iterator<Item = &str> {
+    std::iter::once(worker.model_id())
+        .filter(|name| !name.is_empty() && *name != UNLABELED_WORKER_MODEL_ID)
+        .chain(
+            worker
+                .metadata()
+                .labels
+                .get("served_model_aliases")
+                .into_iter()
+                .flat_map(|aliases| aliases.split(',').filter(|alias| !alias.is_empty())),
+        )
 }
 
 /// Whether `name` selects this worker's base model rather than one of its
@@ -1005,7 +1008,7 @@ pub(crate) fn inferred_lora_name<'a>(
                 if name == requested {
                     return false;
                 }
-                known_base |= !name.is_empty() && name != UNLABELED_WORKER_MODEL_ID;
+                known_base = true;
             }
             known_base
         }))

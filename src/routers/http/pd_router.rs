@@ -7,6 +7,7 @@ use super::pd_types::{
     PdRequestContext,
 };
 use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
+use crate::config::ProgramSchedulingConfig;
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerRegistry,
@@ -81,6 +82,7 @@ pub struct PdRouterBase {
     pub client: Client,
     api_key: Option<String>,
     admin_auth: PdAdminAuth,
+    program_scheduling: Option<Arc<ProgramSchedulingConfig>>,
     prefix_preparation_timeout: Duration,
     pub circuit_breaker_config: CircuitBreakerConfig,
     // Fallback DP size for servers that report no engine metrics
@@ -93,6 +95,7 @@ fn build_dp_workers(
     dp_size: usize,
     worker_type: WorkerType,
     api_key: Option<Arc<str>>,
+    labels: HashMap<String, String>,
     circuit_breaker_config: &CircuitBreakerConfig,
     health_config: Option<&HealthConfig>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
@@ -102,6 +105,7 @@ fn build_dp_workers(
     // IPv6+DP URL corruption where HTTP clients read @N as userinfo (RFC 3986).
     let dp_worker = |rank: usize| -> Arc<dyn Worker> {
         let worker = DPAwareWorker::new(base_url.clone(), rank, dp_size, worker_type.clone())
+            .with_labels(labels.clone())
             .with_selected_worker_api_key(api_key.clone())
             .with_circuit_breaker_config(circuit_breaker_config.clone());
         let worker = match health_config {
@@ -117,6 +121,7 @@ fn build_dp_workers(
             Some(rank) => dp_worker(rank),
             None => {
                 let worker = BasicWorker::new(url.to_string(), worker_type.clone())
+                    .with_labels(labels.clone())
                     .with_selected_worker_api_key(api_key.clone())
                     .with_dp_size(dp_size)
                     .with_circuit_breaker_config(circuit_breaker_config.clone());
@@ -128,6 +133,23 @@ fn build_dp_workers(
             }
         })
         .collect())
+}
+
+async fn program_worker_labels(
+    client: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    program: Option<&ProgramSchedulingConfig>,
+) -> Result<HashMap<String, String>, String> {
+    if crate::backend::is_grpc_url(url)
+        || program.is_none_or(|p| !p.capacity_first_binding && !p.uses_pd_placement())
+    {
+        return Ok(HashMap::new());
+    }
+    // Only the new static placement path may render a prompt on multiple
+    // candidates. Reuse the existing model lookup to filter them first.
+    let (base, rank) = dp_utils::parse_worker_url(url);
+    Ok(crate::kv_index::discovery::served_model_labels(client, &base, api_key, rank, None).await)
 }
 
 impl PdRouterBase {
@@ -538,31 +560,44 @@ impl PdRouterBase {
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
-        self.add_server(url, "prefill", WorkerType::Prefill { bootstrap_port })
+        self.add_server(url, WorkerType::Prefill { bootstrap_port })
             .await
     }
 
     pub async fn add_decode_server(&self, url: String) -> Result<String, PDRouterError> {
-        self.add_server(url, "decode", WorkerType::Decode).await
+        self.add_server(url, WorkerType::Decode).await
     }
 
     async fn add_server(
         &self,
         url: String,
-        role: &str,
         worker_type: WorkerType,
     ) -> Result<String, PDRouterError> {
+        let role = if worker_type == WorkerType::Decode {
+            "decode"
+        } else {
+            "prefill"
+        };
         // Wait for the new server to be healthy
         let api_key = self.worker_auth.key_for(&url);
         self.wait_for_server_health(&url, api_key.as_deref())
             .await?;
 
+        let labels = program_worker_labels(
+            &self.client,
+            &url,
+            self.probe_key(&url),
+            self.program_scheduling.as_deref(),
+        )
+        .await
+        .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
         let workers = build_dp_workers(
             &url,
             dp_size,
             worker_type,
             api_key,
+            labels,
             &self.circuit_breaker_config,
             None,
         )
@@ -574,6 +609,9 @@ impl PdRouterBase {
         {
             return Err(PDRouterError::WorkerAlreadyExists { url });
         }
+        self.worker_registry
+            .register_pd_batch(&workers, self.program_scheduling.is_some())
+            .map_err(|_| PDRouterError::WorkerAlreadyExists { url: url.clone() })?;
 
         info!(
             "Added {} server {} as {} worker(s)",
@@ -582,15 +620,20 @@ impl PdRouterBase {
             workers.len()
         );
         for worker in workers {
-            self.register_and_notify(worker);
+            self.notify_registered(worker);
         }
 
         Ok(format!("Successfully added {} server: {}", role, url))
     }
 
-    /// Register a worker and notify the policy registry.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
         self.worker_registry.register(worker_arc.clone());
+        self.notify_registered(worker_arc);
+    }
+
+    fn notify_registered(&self, worker_arc: Arc<dyn Worker>) {
         let model_id = worker_arc.model_id();
         let policy = self.policy_registry.on_worker_added(model_id, None);
         if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
@@ -868,19 +911,35 @@ impl PdRouterBase {
             )
         });
         let decode_workers = decode_urls.iter().map(|url| (url, WorkerType::Decode));
-        for (url, worker_type) in prefill_workers.chain(decode_workers) {
+        // Honor the startup grace period and validate the entire pool before
+        // publishing any rank. Dynamic registration uses the same probe.
+        let program_scheduling = ctx.router_config.program_scheduling.as_ref();
+        let probes = prefill_workers
+            .chain(decode_workers)
+            .map(|(url, worker_type)| {
+                let key = worker_auth.key_for(url);
+                async move {
+                    let labels =
+                        program_worker_labels(&ctx.client, url, key.as_deref(), program_scheduling)
+                            .await?;
+                    Ok::<_, String>((url, worker_type, key, labels))
+                }
+            });
+        let mut workers = Vec::new();
+        for (url, worker_type, key, labels) in futures_util::future::try_join_all(probes).await? {
             let dp_size = dp_utils::discover_dp_size(&ctx.client, url, fallback_dp_size).await;
-            for worker in build_dp_workers(
+            workers.extend(build_dp_workers(
                 url,
                 dp_size,
                 worker_type,
-                worker_auth.key_for(url),
+                key,
+                labels,
                 &core_cb_config,
                 Some(&health_config),
-            )? {
-                ctx.worker_registry.register(worker);
-            }
+            )?);
         }
+        ctx.worker_registry
+            .register_pd_batch(&workers, program_scheduling.is_some())?;
 
         if let Some(config) = &ctx.router_config.epd {
             super::epd::EncoderStage::validate_consumers(
@@ -994,6 +1053,7 @@ impl PdRouterBase {
             client: ctx.client.clone(),
             api_key: ctx.router_config.api_key.clone(),
             admin_auth,
+            program_scheduling: program_scheduling.cloned().map(Arc::new),
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
@@ -1544,6 +1604,7 @@ mod tests {
             client: Client::new(),
             api_key: None,
             admin_auth: PdAdminAuth::default(),
+            program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size: 1,
@@ -1568,6 +1629,7 @@ mod tests {
             client: Client::new(),
             api_key: None,
             admin_auth: PdAdminAuth::default(),
+            program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size,

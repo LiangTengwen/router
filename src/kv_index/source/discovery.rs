@@ -34,7 +34,6 @@ use mooncake::MooncakeRegistry;
 use observer::WorkerObservation;
 use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 
-pub(crate) use probe::worker_serves_base_model;
 use probe::{
     base_model_names, fetch_kv_event_sources, fetch_native_sources, fetch_source_report,
     grpc_model_id, layout_model, query_model_list, query_worker_metadata_and_models, served_model,
@@ -42,6 +41,7 @@ use probe::{
 };
 pub use probe::{get_grpc_kv_event_sources, GrpcKvEventSourcesResponse};
 pub(crate) use probe::{inferred_lora_name, served_model_labels};
+pub(crate) use probe::{worker_base_model_names, worker_serves_base_model};
 
 /// The worker-stable core of a cache identity. One indexer per key.
 ///

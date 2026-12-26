@@ -16,6 +16,10 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 
 There is no second master switch: HTTP PD mode plus a `program_scheduling` block is the single source of truth. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
 
+Static HTTP pools with capacity-first binding or P/D placement enabled use the base model names and aliases reported at registration.
+Once any P or D reports a name, only verified workers can serve Program turns.
+Pools where no worker reports model names retain legacy routing.
+
 What this feature does **not** claim:
 
 - no physical KV reservation on D — a logical seat is not a KV guarantee;
@@ -60,6 +64,19 @@ To enable warm remote KV reuse and the automatic TTL, add to the same JSON:
 ```
 
 Set `decoder_kv_blocks_ttl` above the p95 tool gap so the D source can still serve the retained blocks when the next turn arrives.
+
+Register each P/D rank once. An unpinned endpoint and a pinned URL for
+the same rank cannot share separate Program concurrency limits.
+
+For capacity-first KV placement set `capacity_first_binding` to `true`,
+`binding_strategy` to `kv_aware`, and the effective Decode policy to
+`kv_aware`. Admission supplies the eligible ranks. The policy compares
+projected token counts when every rank has a price and falls back to request
+counts for the entire pool when any price is missing. Tied Decode ranks
+rotate within the model pool on successful multi-rank bindings. The Router
+selects Prefill independently on each turn.
+
+KV-aware Program binding requires a static P/D pool.
 
 ## Program identity
 
@@ -146,7 +163,8 @@ remain Router 503s.
 | `token_capacity_per_dp_rank` | required in PD | KV tokens of one D rank; capacity and low-watermark checks use it |
 | `max_active_programs_per_target` | `0` (auto) | auto = `2 × pd.max_prefill_requests_per_target`, clamped to `[4, 64]`; set explicitly to reproduce a run |
 | `admission_waiting_request_threshold` | `0` (auto) | auto = `2 × pd.max_prefill_requests_per_target`, clamped to `[4, 64]`; `1` makes the active-Program bound ineffective |
-| `binding_strategy` | `consistent_hash` | `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware` |
+| `capacity_first_binding` | `false` | Set to `true` to rank only targets that can admit the front turn. Incompatible with `binding_only`. |
+| `binding_strategy` | `consistent_hash` | `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, `kv_aware` (requires `capacity_first_binding`) |
 | `global_queue` | `false` | one Router-wide Program queue instead of per-rank queues |
 | `resume_order` | `mru` | `mru` or `fcfs` |
 | `queue_timeout_seconds` | `600` | one absolute queue deadline from registration through admission and P permit acquisition (including a retry). Expiry returns HTTP 429. Work already executing and response streaming keep their own timeouts |
@@ -251,7 +269,7 @@ Do **not** enable the automatic TTL when the interactive tail matters more than 
 
 **Tool gaps are long (tens of seconds to minutes).** Warm reuse only helps if the source lease outlives the gap. Increase `decoder_kv_blocks_ttl`, then `max_acting_ttl_seconds`; automatic TTL stays zero until its interval window matures. A TTL beyond the source lease only skips re-admission, not recomputation.
 
-**Admission is thrashing.** Check `router_queued_programs` and `queue_timeout_seconds`; a rising 429 rate means the active-Program bound or the seat TTL is too aggressive for the arrival pattern. Lower `max_acting_ttl_seconds` or raise `max_active_programs_per_target`/`queue_timeout_seconds`.
+**Admission is thrashing.** Check `scheduler.retained_requests` and `queue_timeout_seconds`. With capacity-first binding, new Programs waiting for a rank count toward this total even when every rank reports zero `router_queued_programs`. Check worker availability and metrics freshness before adjusting the active Program limit or TTL.
 
 ## Troubleshooting
 
