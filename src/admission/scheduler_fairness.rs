@@ -5,7 +5,7 @@
 
 use super::scheduler::Admission;
 use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
-use super::{ProgramRef, ProgramState, ProgramStatus};
+use super::{ProgramDispatch, ProgramRef, ProgramState, ProgramStatus};
 use std::time::{Duration, Instant};
 
 struct ForceResumeEstimate {
@@ -27,18 +27,52 @@ impl ForceResumeEstimate {
 }
 
 impl Admission {
-    /// Freeze the current work-ahead estimate when a Program enters a rank queue.
-    pub(super) fn set_force_resume_deadline(
-        &self,
-        state: &mut ProgramSchedulerState,
-        target_id: &str,
-        candidate: &ProgramRef,
-        now: Instant,
-    ) {
-        let estimate = if self.config.global_queue {
-            self.global_force_resume_timeout(state, candidate, now)
+    /// Register a new FIFO head or refresh a promoted head after cancellation.
+    /// Only the head owns the queue age and the frozen work-ahead estimate.
+    pub(super) fn queue_head(&self, state: &mut ProgramSchedulerState, candidate: &ProgramRef) {
+        let Some(arrived_at) = state.runtime.front_arrived_at(candidate) else {
+            return;
+        };
+        let decision = state
+            .decisions
+            .get_mut(candidate)
+            .expect("retained Program");
+        decision.queued_at = Some(arrived_at);
+        decision.force_resume_deadline = None;
+        let estimate = if let Some(target) = decision.last_target.clone() {
+            let queue = if self.config.global_queue {
+                state
+                    .global_queues
+                    .entry(candidate.model_pool().to_owned())
+                    .or_default()
+            } else {
+                state.rank_queues.entry(target.clone()).or_default()
+            };
+            if !queue.contains(candidate) {
+                queue.push_back(candidate.clone());
+            }
+            let now = Instant::now();
+            if self.config.global_queue {
+                self.global_force_resume_timeout(state, candidate, now)
+            } else {
+                self.force_resume_timeout(state, &target, candidate, now)
+            }
         } else {
-            self.force_resume_timeout(state, target_id, candidate, now)
+            if self.capacity_first() {
+                state.capacity_waiters.insert(candidate.clone());
+                // First turns share the model queue with resumes, but have
+                // no home or resume deadline until placement commits.
+                if self.config.global_queue {
+                    let queue = state
+                        .global_queues
+                        .entry(candidate.model_pool().to_owned())
+                        .or_default();
+                    if !queue.contains(candidate) {
+                        queue.push_back(candidate.clone());
+                    }
+                }
+            }
+            return;
         };
         let timeout = state
             .runtime
@@ -47,7 +81,7 @@ impl Admission {
             .unwrap_or(estimate.timeout)
             .min(self.config.queue_timeout);
         if let Some(decision) = state.decisions.get_mut(candidate) {
-            decision.force_resume_deadline = Some(now + timeout);
+            decision.force_resume_deadline = Some(arrived_at + timeout);
             decision.force_resume_timeout = Some(timeout);
             decision.force_resume_active_remaining_rounds = estimate.active_remaining_rounds;
             decision.force_resume_pool_remaining_rounds = estimate.pool_remaining_rounds;
@@ -98,25 +132,11 @@ impl Admission {
             .sum::<f64>();
         let fallback_rounds =
             target_rounds.values().sum::<f64>() / target_rounds.len().max(1) as f64;
-        let mut queued = state
-            .global_queues
-            .get(candidate.model_pool())
+        let pool_remaining = self
+            .ordered_waiters(state, state.global_queues.get(candidate.model_pool()), now)
             .into_iter()
-            .flatten()
-            .filter(|program| {
-                state.runtime.view(program).is_some_and(|runtime| {
-                    runtime.state == ProgramState::Paused
-                        && runtime.status == ProgramStatus::Reasoning
-                        && runtime.waiting_requests > 0
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        self.order_resume_candidates(state, &mut queued, now);
-        let pool_remaining = queued
-            .into_iter()
-            .take_while(|program| program != candidate)
-            .filter_map(|program| state.decisions.get(&program))
+            .take_while(|&program| program != candidate)
+            .filter_map(|program| state.decisions.get(program))
             .map(|decision| {
                 decision
                     .last_target
@@ -168,28 +188,11 @@ impl Admission {
                 })
             })
             .sum::<f64>();
-        let mut queued = state
-            .rank_queues
-            .get(target_id)
+        let pool_remaining = self
+            .ordered_waiters(state, state.rank_queues.get(target_id), now)
             .into_iter()
-            .flatten()
-            .filter(|program| {
-                state.runtime.view(program).is_some_and(|runtime| {
-                    runtime.state == ProgramState::Paused
-                        && runtime.status == ProgramStatus::Reasoning
-                        && runtime.waiting_requests > 0
-                }) && state
-                    .decisions
-                    .get(program)
-                    .and_then(|decision| decision.last_target.as_deref())
-                    == Some(target_id)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        self.order_resume_candidates(state, &mut queued, now);
-        let pool_remaining = queued
-            .into_iter()
-            .take_while(|program| program != candidate)
+            .take_while(|&program| program != candidate)
+            .filter(|&program| state.decisions[program].last_target.as_deref() == Some(target_id))
             .count() as f64
             * target_rounds.max(1.0);
         let maximum = self.config.force_resume_timeout.as_secs_f64();
@@ -208,9 +211,10 @@ impl Admission {
     pub(super) fn yield_completed_segment(
         &self,
         state: &mut ProgramSchedulerState,
-        program: &ProgramRef,
+        dispatch: &ProgramDispatch,
         now: Instant,
     ) -> bool {
+        let program = dispatch.program();
         let Some(runtime) = state.runtime.view(program) else {
             return false;
         };
@@ -226,52 +230,44 @@ impl Admission {
         let Some(target_id) = runtime.placement else {
             return false;
         };
-        let mut queued = if self.config.global_queue {
-            let mut queued = state
-                .global_queues
-                .get(program.model_pool())
-                .into_iter()
-                .flatten()
-                .filter(|waiter| {
-                    state.runtime.view(waiter).is_some_and(|runtime| {
-                        runtime.state == ProgramState::Paused
-                            && runtime.status == ProgramStatus::Reasoning
-                            && runtime.waiting_requests > 0
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            self.order_resume_candidates(state, &mut queued, now);
-            queued.retain(|waiter| {
-                state.decisions.get(waiter).is_some_and(|candidate| {
-                    candidate.last_target.as_deref() == Some(target_id.as_str())
-                })
-            });
-            queued
+        let queue = if self.config.global_queue {
+            state.global_queues.get(program.model_pool())
         } else {
-            let mut queued = state
-                .rank_queues
-                .get(&target_id)
-                .into_iter()
-                .flatten()
-                .filter(|waiter| {
-                    state.runtime.view(waiter).is_some_and(|runtime| {
-                        runtime.state == ProgramState::Paused
-                            && runtime.status == ProgramStatus::Reasoning
-                            && runtime.waiting_requests > 0
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            self.order_resume_candidates(state, &mut queued, now);
-            queued
+            state.rank_queues.get(&target_id)
         };
-        let Some(waiter) = queued.drain(..).find(|waiter| waiter != program) else {
+        // A paused head can retain its Decode binding while Prefill is unavailable.
+        let waiter_required = self
+            .ordered_waiters(state, queue, now)
+            .into_iter()
+            .find_map(|waiter| {
+                let d = state.decisions.get(waiter)?;
+                if !d.target_is_eligible(&target_id) {
+                    return None;
+                }
+                if let Some(home) = &d.last_target {
+                    return (home == &target_id)
+                        .then(|| d.private_tokens(self.decode_buffer_tokens()));
+                }
+                // Only give up a colocated seat if an unbound head needs
+                // this specific slot and can use it immediately.
+                if self.config.pd_mode
+                    || !state.capacity_waiters.contains(waiter)
+                    || state.runtime.front_request_hints(waiter)?.priority
+                        < dispatch.request_hints().priority
+                {
+                    return None;
+                }
+                let targets = state.model_targets.get(waiter.model_pool())?;
+                let demand = self.capacity_demand(state, waiter, d, None, now);
+                let plan = self.capacity_plan(state, program, &target_id, now, Some(demand))?;
+                (!targets
+                    .iter()
+                    .any(|rank| self.rank_admission_plan(state, waiter, rank, now).is_some()))
+                .then_some(plan.required_tokens)
+            });
+        let Some(waiter_required) = waiter_required else {
             return false;
         };
-        let waiter_required = state.decisions.get(&waiter).map_or(0.0, |decision| {
-            decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-        });
         let future_relief = state
             .runtime
             .iter_views()
@@ -302,53 +298,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn force_deadline_uses_static_fallback_before_window_matures() {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-        let target = ProgramTarget {
-            id: "rank-0".into(),
-            base_url: "http://rank-0".into(),
-            dp_rank: Some(0),
-        };
-        let identity = ProgramIdentity::from_request(
-            None,
-            Some(&json!({"vllm_xargs":{"agentic_context":{
-                "program_id":"p","task_id":"task","expected_resume":true
-            }}})),
-            Some("model"),
-        )
-        .unwrap()
-        .unwrap();
-        scheduler.sync_targets("model", &[target]);
-        let now = Instant::now();
-        let mut state = scheduler.test_ledger().state.lock();
-        let handle = state.runtime.retain_request(
-            &identity,
-            crate::program_core::ContextTokens::estimated(100),
-            None,
-            now,
-        );
-        scheduler.ensure_decision_state(
-            &mut state,
-            &identity,
-            handle.program().clone(),
-            crate::program_core::ContextTokens::estimated(100),
-            now,
-            None,
-        );
-        state
-            .rank_queues
-            .entry("rank-0".into())
-            .or_default()
-            .push_back(handle.program().clone());
-        scheduler.test_ledger().set_force_resume_deadline(
-            &mut state,
-            "rank-0",
-            handle.program(),
-            now,
-        );
-        assert_eq!(
-            state.decisions[handle.program()].force_resume_deadline,
-            Some(now + scheduler.test_ledger().config.force_resume_timeout)
-        );
+    fn bound_force_deadline_follows_the_head_and_falls_back_before_window_matures() {
+        for global_queue in [false, true] {
+            let mut config = ProgramSchedulerConfig {
+                global_queue,
+                ..Default::default()
+            };
+            config.progress_ttl.token_capacity = Some(1);
+            let scheduler = ProgramScheduler::new(config);
+            scheduler.sync_targets(
+                "model",
+                &[ProgramTarget {
+                    id: "rank-0".into(),
+                    base_url: "http://rank-0".into(),
+                    dp_rank: Some(0),
+                }],
+            );
+            let register = |context| {
+                let id = ProgramIdentity::from_request(
+                    None,
+                    Some(&json!({"vllm_xargs":{"agentic_context":context}})),
+                    Some("model"),
+                )
+                .unwrap()
+                .unwrap();
+                scheduler.register(id, 100.into(), None, None).unwrap()
+            };
+            let ledger = scheduler.test_ledger();
+            let check = |program: &ProgramRef, timeout| {
+                let state = ledger.state.lock();
+                let arrival = state.runtime.front_arrived_at(program).unwrap();
+                assert_eq!(state.decisions[program].queued_at, Some(arrival));
+                assert_eq!(
+                    state.decisions[program].force_resume_deadline,
+                    Some(arrival + timeout)
+                );
+            };
+            let head = register(json!({"program_id":"p", "deadline_seconds":1}));
+            let next = register(json!({"program_id":"p"}));
+            check(head.handle().program(), Duration::from_secs(1));
+            drop(head);
+            check(next.handle().program(), ledger.config.force_resume_timeout);
+        }
     }
 }
