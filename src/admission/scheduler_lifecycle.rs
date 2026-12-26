@@ -76,9 +76,13 @@ impl Admission {
         now: Instant,
     ) {
         self.release_expired_paused(state, now);
-        self.expire_acting_ttls(state, now);
-        self.repair_capacity(state, now);
-        self.schedule_waiting(state, now);
+        let expired = self.expire_acting_ttls(state, now);
+        let repaired = self.repair_capacity(state, now);
+        // A bound resume can make a skipped cold head eligible via batch gain.
+        let resumed = self.schedule_waiting(state, now);
+        if expired || repaired || resumed {
+            state.wake_capacity_waiters();
+        }
     }
 
     /// Record one backend completion and run the same follow-up decisions as a tick.
@@ -228,10 +232,19 @@ impl Admission {
             return false;
         }
         let runtime_after = state.runtime.view(dispatch.program());
-        let next_output_reservation = state
-            .runtime
-            .front_request_hints(dispatch.program())
-            .and_then(|h| h.expected_output_tokens);
+        let still_executing = runtime_after
+            .as_ref()
+            .is_some_and(|runtime| runtime.in_flight_requests > 0);
+        let next_output_reservation = if still_executing && !self.config.binding_only {
+            state.runtime.active_output_budget(
+                dispatch.program(),
+                self.config.progress_ttl.decode_buffer_tokens,
+            )
+        } else if !self.config.binding_only {
+            self.successor_output_reservation(&mut state, dispatch.program())
+        } else {
+            None
+        };
 
         // A retained successor continues the same reasoning placement. Match
         // the historical Router behavior by cancelling a deferred capacity
@@ -495,21 +508,11 @@ impl Admission {
                     "Program scheduling diagnostic"
                 );
             }
-            decision.output_token_reservation = if self.config.pd_mode {
-                next_output_reservation
-            } else {
-                None
-            };
+            decision.overlapping_turns = still_executing;
+            decision.output_token_reservation = next_output_reservation;
         }
-        // The retained successor is now the front turn. In PD mode its
-        // request-scoped context may be smaller than the completed turn's;
-        // update it before reconciling the active reservation below.
-        if let Some(context_tokens) = state.runtime.front_request_context(dispatch.program()) {
-            if let Some(decision) = state.decisions.get_mut(dispatch.program()) {
-                if self.config.pd_mode || context_tokens > decision.context.tokens() {
-                    decision.set_context_tokens(context_tokens);
-                }
-            }
+        if !self.capacity_first() || !still_executing {
+            self.adopt_front_context(&mut state, dispatch.program());
         }
         if self.config.prediction_profile.mode != PredictionMode::Off {
             if let Some((pending, actual_tokens)) = output_observation {
@@ -579,18 +582,19 @@ impl Admission {
                 }
             }
         }
-        if state
-            .runtime
-            .view(dispatch.program())
-            .is_some_and(|runtime| runtime.state == ProgramState::Active)
-        {
-            let accounted_tokens_after = state.decisions[dispatch.program()]
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-            Self::adjust_usage(
-                &mut state,
-                &target_id,
-                accounted_tokens_after - accounted_tokens_before,
-            );
+        if state.runtime.placement(dispatch.program()).is_some() {
+            let delta = state.decisions[dispatch.program()]
+                .private_tokens(self.decode_buffer_tokens())
+                - accounted_tokens_before;
+            // Returning to the default output buffer during a TTL can itself
+            // release part of a reservation that has not reached the backend.
+            if delta < 0.0
+                && completion_action == Some(CompletionAction::StartActingTtl)
+                && !acting_ttl.is_zero()
+            {
+                self.protect_successor(&mut state, &target_id);
+            }
+            Self::adjust_usage(&mut state, &target_id, delta);
         }
         if let Some(sample) = request_sample {
             state
@@ -604,8 +608,6 @@ impl Admission {
         }
         if !self.config.binding_only {
             self.yield_completed_segment(&mut state, dispatch.program(), now);
-        }
-        if self.config.pd_mode {
             state.runtime.notify_front(dispatch.program());
         }
         self.run_periodic_decisions(&mut state, now);
@@ -630,6 +632,7 @@ impl Admission {
         );
         self.expire_acting_ttls(state, now);
         self.release_expired_paused(state, now);
+        state.wake_capacity_waiters();
         if !self.config.binding_only {
             self.repair_capacity(state, now);
             self.schedule_waiting(state, now);
@@ -725,26 +728,11 @@ impl Admission {
         program: &ProgramRef,
         now: Instant,
     ) {
-        for queue in state.rank_queues.values_mut() {
-            queue.retain(|queued| queued != program);
-        }
-        for queue in state.global_queues.values_mut() {
-            queue.retain(|queued| queued != program);
-        }
-        let active_relief = state
-            .runtime
-            .view(program)
-            .filter(|runtime| runtime.state == ProgramState::Active)
-            .and_then(|runtime| runtime.placement)
-            .and_then(|target_id| {
-                state.decisions.get(program).map(|decision| {
-                    (
-                        target_id,
-                        decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens),
-                    )
-                })
-            });
+        state.dequeue_bound(program);
+        let active_relief = self.active_charge(state, program);
         if state.runtime.release_idle(program, now) {
+            state.capacity_waiters.remove(program);
+            state.binding_started.remove(program);
             if let Some((target_id, tokens)) = active_relief {
                 Self::adjust_usage(state, &target_id, -tokens);
             }
