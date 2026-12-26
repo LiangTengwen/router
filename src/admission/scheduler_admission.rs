@@ -3406,6 +3406,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pd_fitted_ttl_requires_opt_in_and_a_complete_window() {
+        for (enabled, mature) in [(false, true), (true, false), (true, true)] {
+            let mut scheduler = pd_scheduler(1_000_000);
+            scheduler.test_ledger_mut().config.pd_progress_ttl = enabled;
+            let dispatch = scheduler
+                .acquire(identity("pd-fitted"), 50_000, &[target()], None)
+                .await
+                .unwrap();
+            let ledger = scheduler.test_ledger();
+            let window = ledger.config.progress_ttl.stats_window_size;
+            {
+                let mut state = ledger.state.lock();
+                let rank = state.rank_factors.get_mut("rank-0").unwrap();
+                for _ in 0..window - usize::from(!mature) {
+                    rank.push_continuity(
+                        crate::program_core::ContinuitySample {
+                            interval_seconds: 0.01,
+                            cache_miss_impact_seconds: 10.0,
+                        },
+                        window,
+                    );
+                }
+            }
+            scheduler.complete(&dispatch, true, false, Some(50_000), None);
+            let state = ledger.state.lock();
+            let retained = state.decisions[dispatch.program()].ttl_deadline.is_some();
+            assert_eq!(retained, enabled && mature);
+        }
+    }
+
+    #[tokio::test]
     async fn pd_explicit_ttl_is_clipped_to_deployment_maximum() {
         let mut scheduler = pd_scheduler(1000);
         scheduler

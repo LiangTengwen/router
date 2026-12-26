@@ -183,6 +183,7 @@ remain Router 503s.
 | Field | Default | Notes |
 | --- | --- | --- |
 | `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target |
+| `progress_ttl` | `false` | Fit the existing Progress-TTL for cold P/D turns. |
 | `explicit_ttl` | `false` | honor request-supplied `kv_retention_ttl` (bounded by `max_acting_ttl_seconds`) |
 | `exclusive_capacity_accounting` | `true` | treat native D occupancy and Program reservations as the same KV instead of adding them |
 | `prefill_kv_high_watermark` | `0.85` | when P KV usage is above it, tighten the Program-count cap back to the P permit count; `0` disables |

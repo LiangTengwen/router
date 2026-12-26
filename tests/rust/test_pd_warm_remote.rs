@@ -828,13 +828,24 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
     let d = engine(false, false, false).await;
     // Only the automatic TTL is requested: the executor is needed for seat
     // sizing, but no candidate can ever be consumed.
-    let r = router_with_warm_remote(
-        &p,
+    let policy = PolicyConfig::RoundRobin;
+    let (mut cfg, urls) = warm_router_config(
+        &[&p],
         &d,
-        false,
-        json!({"warm_remote": false, "automatic_ttl": true, "ttl_online": true}),
-    )
-    .await;
+        &policy,
+        true,
+        json!({"warm_remote": false, "automatic_ttl": true, "progress_ttl": true,
+               "ttl_online": false, "explicit_ttl": false}),
+    );
+    let schedule = cfg.program_scheduling.as_mut().unwrap();
+    schedule.pd.local_append = false;
+    // Progress TTL has a positive fit before the automatic solver has enough samples.
+    schedule.stats_window_size = 1;
+    schedule.prefill_cost_model.intercept_seconds = 10.0;
+    let ctx = Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
+    let select =
+        PolicyFactory::create_from_config(&policy, Some(&ctx.policy_registry.kv_affinity_table()));
+    let r = router_with_selection(&ctx, select, urls, &d).await;
     assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
     assert_eq!(call(&r, next_prompt(), false).await.0, StatusCode::OK);
     let response = r.get_worker_loads().await;
@@ -847,6 +858,9 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
         .expect("warm-remote diagnostics");
     assert!(counters.get("candidate_published").is_none());
     assert!(counters.get("candidate_claimed").is_none());
+    assert_eq!(counters["automatic_ttl_zero"], 2);
+    let rank = &value["program_scheduling"]["scheduler"]["ranks"][0];
+    assert_eq!(rank["programs"][0]["state"], "paused", "{rank}");
 }
 
 #[tokio::test]
