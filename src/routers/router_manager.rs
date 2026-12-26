@@ -5,7 +5,8 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
-use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
+use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
+use crate::kv_index::discovery::{served_base_model_ids, worker_serves_base_model};
 use crate::policies::kv_aware_ops;
 use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
@@ -150,37 +151,28 @@ impl RouterManager {
 
     /// Get router for a specific model based on worker types
     pub fn get_router_for_model(&self, model_id: &str) -> Option<Arc<dyn RouterTrait>> {
-        // Query workers for this model from registry
         let workers = self.worker_registry.get_by_model(model_id);
-
-        if !workers.is_empty() {
-            // Determine router based on worker types
-            let has_pd_workers = workers.iter().any(|w| {
-                matches!(
-                    w.worker_type(),
-                    WorkerType::Prefill { .. } | WorkerType::Decode
-                )
-            });
-
-            let router_id = if has_pd_workers {
-                RouterId::new("http-pd".to_string())
-            } else {
-                RouterId::new("http-regular".to_string())
-            };
-
-            // Return the router if it exists
-            if let Some(router) = self.routers.get(&router_id) {
+        // An indexed primary takes precedence over a Program P/D alias.
+        let pd = workers
+            .iter()
+            .any(|w| w.worker_type() != WorkerType::Regular)
+            || (workers.is_empty()
+                && self.config.program_scheduling.is_some()
+                && self.worker_registry.any_worker(|w| {
+                    matches!(w.worker_type(), WorkerType::Prefill { .. })
+                        && worker_serves_base_model(w, model_id)
+                })
+                && self.worker_registry.any_worker(|w| {
+                    w.worker_type() == WorkerType::Decode && worker_serves_base_model(w, model_id)
+                }));
+        if pd || !workers.is_empty() {
+            let id = if pd { "http-pd" } else { "http-regular" };
+            if let Some(router) = self.routers.get(&RouterId::new(id.into())) {
                 return Some(router.clone());
             }
         }
-
-        // Fall back to default router
-        let default_router = self.default_router.read().unwrap();
-        if let Some(ref default_id) = *default_router {
-            self.routers.get(default_id).map(|r| r.clone())
-        } else {
-            None
-        }
+        let default = self.default_router.read().unwrap();
+        self.routers.get(default.as_ref()?).map(|r| r.clone())
     }
 
     /// Get workers for routing decision
@@ -198,7 +190,15 @@ impl RouterManager {
         config: WorkerConfigRequest,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
         // This entry point builds BasicWorker, which never expands HTTP ranks.
-        if !matches!(config.worker_type.as_deref(), Some("prefill" | "decode")) {
+        let role = match config.worker_type.as_deref() {
+            Some("prefill") => WorkerType::Prefill {
+                bootstrap_port: config.bootstrap_port,
+            },
+            Some("decode") => WorkerType::Decode,
+            _ => WorkerType::Regular,
+        };
+        let pd = role != WorkerType::Regular;
+        if !pd {
             crate::routers::router::validate_http_rank(&config.url, 1).map_err(|error| {
                 WorkerErrorResponse {
                     error,
@@ -206,15 +206,44 @@ impl RouterManager {
                 }
             })?;
         }
-        // Build labels from configuration
-        let mut labels = config.labels.clone();
+        let mut labels = config.labels;
+        let program = self.config.program_scheduling.as_ref().filter(|_| pd);
+        let invalid = |error| WorkerErrorResponse {
+            error,
+            code: "INVALID_PD_WORKER".into(),
+        };
+        if let Some(program) = program {
+            program.validate_pd_admission().map_err(invalid)?;
+            program
+                .validate_pd_metrics_url(&config.url, matches!(role, WorkerType::Prefill { .. }))
+                .map_err(invalid)?;
+        }
 
-        // Discover the model through the backend's standard model API if the
-        // caller did not provide it.
-        let model_id = if let Some(model_id) = config.model_id {
+        let verified = program.is_some() && crate::backend::is_grpc_url(&config.url);
+        // Preserve explicitly configured HTTP pools. For discovered names use
+        // only aliases from the same probe as the primary.
+        if verified || (program.is_some() && config.model_id.is_none()) {
+            labels.remove("served_model_aliases");
+        }
+        let model_id = if verified {
+            // IGW endpoints are dynamic. Never send a configured worker key.
+            let reported = crate::backend::control::validate_grpc_program_worker(
+                &config.url,
+                None,
+                config.model_id.as_deref(),
+                1,
+            )
+            .await
+            .map_err(invalid)?;
+            labels.extend(reported);
+            labels["model_id"].clone()
+        } else if let Some(model_id) = config.model_id {
             model_id
         } else {
-            match self.query_model_id(&config.url).await {
+            match self
+                .query_model_id(&config.url, program.map(|_| &mut labels))
+                .await
+            {
                 Ok(model_id) => model_id,
                 Err(e) => {
                     warn!("Failed to discover model from {}: {}", config.url, e);
@@ -236,7 +265,7 @@ impl RouterManager {
                 .as_ref()
                 .is_some_and(|policy| kv_aware_ops(policy.as_ref()).is_some())
             || labels.get("policy").is_some_and(|hint| hint == "kv_aware");
-        if uses_kv && !labels.contains_key("served_model_aliases") {
+        if uses_kv && !verified && !labels.contains_key("served_model_aliases") {
             labels.extend(
                 crate::kv_index::discovery::served_model_labels(
                     &self.client,
@@ -257,31 +286,18 @@ impl RouterManager {
             labels.insert("cost".to_string(), cost.to_string());
         }
 
-        let worker = match config.worker_type.as_deref() {
-            Some("prefill") => WorkerFactory::create_prefill_with_labels(
-                config.url.clone(),
-                config.bootstrap_port,
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            Some("decode") => WorkerFactory::create_decode_with_labels(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            // IGW registers one endpoint per group. Keep its size so canaries
-            // skip unpinned multi-rank workers.
-            _ => WorkerFactory::create_regular_with_labels_and_dp_size(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-                self.config.intra_node_data_parallel_size,
-            ),
-        };
-
-        let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let policy_hint = labels.get("policy").map(String::as_str);
-        let regular = if worker_arc.worker_type() == WorkerType::Regular {
+        let mut worker = BasicWorker::new(config.url.clone(), role).with_labels(labels);
+        // IGW registers one endpoint per group. Canaries skip unpinned multi-rank workers.
+        if !pd && self.config.intra_node_data_parallel_size > 1 {
+            worker = worker.with_dp_size(self.config.intra_node_data_parallel_size);
+        }
+        let worker_arc: Arc<dyn Worker> = Arc::new(worker);
+        let policy_hint = worker_arc
+            .metadata()
+            .labels
+            .get("policy")
+            .map(String::as_str);
+        let regular = if !pd {
             self.routers
                 .get(&RouterId::new("http-regular".into()))
                 .map(|router| router.clone())
@@ -297,9 +313,15 @@ impl RouterManager {
                 .register_managed_worker(&worker_arc, policy_hint)
                 .await
         } else {
-            let worker_id = self.worker_registry.register(worker_arc.clone());
+            let worker_id = if program.is_some() {
+                self.worker_registry
+                    .register_igw_pd(worker_arc.clone())
+                    .map_err(invalid)?
+            } else {
+                self.worker_registry.register(worker_arc.clone())
+            };
             let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
-            if worker_arc.worker_type() == WorkerType::Regular {
+            if !pd {
                 if let Some(kv) = kv_aware_ops(policy.as_ref()) {
                     kv.register_worker(worker_arc.as_ref(), None, None);
                 }
@@ -319,18 +341,8 @@ impl RouterManager {
             policy.init_workers(&self.worker_registry.get_by_model_fast(&model_id));
         }
 
-        // Log which type of router would handle this worker (for debugging)
-        let expected_router = match config.worker_type.as_deref() {
-            Some("prefill") | Some("decode") => "http-pd",
-            _ => "http-regular",
-        };
-
         info!(
-            "Worker for model '{}' would be handled by '{}' router based on type",
-            model_id, expected_router
-        );
-
-        info!(
+            router = if pd { "http-pd" } else { "http-regular" },
             "Added worker {} with URL {} for model {} using policy {}",
             worker_id.as_str(),
             config.url,
@@ -435,7 +447,11 @@ impl RouterManager {
     }
 
     /// Query model identity through OpenAI `/v1/models` or the gRPC control API.
-    async fn query_model_id(&self, url: &str) -> Result<String, String> {
+    async fn query_model_id(
+        &self,
+        url: &str,
+        pd_labels: Option<&mut std::collections::HashMap<String, String>>,
+    ) -> Result<String, String> {
         if crate::backend::is_grpc_url(url) {
             // IGW registration accepts caller-supplied URLs. Keep the shared worker key private.
             let info = crate::backend::get_grpc_model_info(url, Duration::from_secs(10)).await?;
@@ -463,10 +479,18 @@ impl RouterManager {
             .json()
             .await
             .map_err(|error| format!("invalid model list from {models_url}: {error}"))?;
-        models["data"]
-            .as_array()
-            .and_then(|data| data.first())
-            .and_then(|model| model["id"].as_str())
+        let primary = if let Some(labels) = pd_labels {
+            let mut ids = served_base_model_ids(&models);
+            let primary = ids.next();
+            let aliases: Vec<_> = ids.filter(|name| !name.contains(',')).collect();
+            if !aliases.is_empty() {
+                labels.insert("served_model_aliases".into(), aliases.join(","));
+            }
+            primary
+        } else {
+            models["data"][0]["id"].as_str()
+        };
+        primary
             .filter(|model_id| !model_id.trim().is_empty())
             .map(str::to_string)
             .ok_or_else(|| format!("{models_url} returned no model id"))
@@ -1058,9 +1082,70 @@ impl std::fmt::Debug for RouterManager {
 mod tests {
     use super::*;
     use crate::config::PolicyConfig;
-    use crate::core::BasicWorker;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn igw_program_uses_all_base_models_for_both_roles() {
+        use serde_json::{from_value, json};
+        let app = axum::Router::new().route("/{role}/v1/models", axum::routing::get(
+            |axum::extract::Path(role): axum::extract::Path<String>| async move {
+                Json(json!({"data":[
+                    {"id":role}, {"id":"shared"}, {"id":"regular"}, {"id":"adapter","parent":"shared"}
+                ]}))
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut manager = manager_with_models(&["regular"]);
+        manager.config.program_scheduling = Some(
+            from_value(json!({
+                "token_capacity_per_dp_rank":1000,"enable_batch_gain_admission":false
+            }))
+            .unwrap(),
+        );
+        let add =
+            |role: &str, model: Option<&str>| {
+                manager.add_worker(from_value(json!({
+                "url":format!("http://{address}/{role}"), "worker_type":role, "model_id": model,
+                "labels":{"served_model_aliases":"manual"}
+            })).unwrap())
+            };
+        let regular: Arc<dyn RouterTrait> = Arc::new(manager_with_models(&[]));
+        let pd: Arc<dyn RouterTrait> = Arc::new(manager_with_models(&[]));
+        manager.register_router(RouterId::new("http-regular".into()), regular.clone());
+        manager.register_router(RouterId::new("http-pd".into()), pd.clone());
+        for role in ["prefill", "decode"] {
+            let worker = add(role, None).await.unwrap().worker.unwrap();
+            assert_eq!(worker.model_id, role);
+            if role == "prefill" {
+                assert!(Arc::ptr_eq(
+                    &manager.get_router_for_model("shared").unwrap(),
+                    &regular
+                ));
+            }
+            assert_eq!(worker.metadata["served_model_aliases"], "shared,regular");
+        }
+        server.abort();
+        for (model, expected) in [
+            ("shared", &pd),
+            ("adapter", &regular),
+            ("regular", &regular),
+            ("manual", &regular),
+        ] {
+            assert!(
+                Arc::ptr_eq(&manager.get_router_for_model(model).unwrap(), expected),
+                "{model}"
+            );
+        }
+        let worker = add("decode", Some("declared"))
+            .await
+            .unwrap()
+            .worker
+            .unwrap();
+        assert_eq!(worker.metadata["served_model_aliases"], "manual");
+    }
 
     #[tokio::test]
     async fn alias_probe_only_runs_when_kv_policy_can_use_it() {

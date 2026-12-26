@@ -973,7 +973,7 @@ pub(crate) async fn served_model_labels(
 }
 
 /// Base model IDs in the OpenAI model list. A LoRA entry names its parent.
-fn served_base_model_ids(body: &serde_json::Value) -> impl Iterator<Item = &str> {
+pub(crate) fn served_base_model_ids(body: &serde_json::Value) -> impl Iterator<Item = &str> {
     body.get("data")
         .and_then(serde_json::Value::as_array)
         .into_iter()
