@@ -240,18 +240,12 @@ impl PdLoadManager {
     }
 
     pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
-        self.request_counts(Stage::Prefill, workers)
-    }
-
-    /// Discovery rebuilds workers on every turn. Sample their shared
-    /// endpoint counts under one lock before Program policy selection.
-    pub(super) fn request_counts(&self, stage: Stage, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
         let loads = self.loads.lock();
         workers
             .iter()
             .map(|worker| {
                 loads
-                    .sample(stage, &PdEndpoint::for_worker(worker.as_ref()))
+                    .sample(Stage::Prefill, &PdEndpoint::for_worker(worker.as_ref()))
                     .requests
             })
             .collect()
