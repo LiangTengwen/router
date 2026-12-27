@@ -69,10 +69,10 @@ the same rank cannot share separate Program concurrency limits.
 ## Static gRPC P/D
 
 Use static `grpc://` URLs and NIXL pull for every Prefill and Decode worker.
-A Program turn waits for Prefill and requires a valid pull handoff before
-dispatching Decode. Native requests keep the existing connector behavior.
-The Router checks that
-the workers accept token IDs and uses vLLM 0.30.0 or later for KV transfer.
+A remote Program turn waits for Prefill and requires a valid pull handoff
+before dispatching Decode. Native requests keep the existing connector behavior.
+The Router checks that workers accept token IDs and use vLLM 0.30.0 or later
+for KV transfer.
 The same checks apply when adding workers at runtime. The Router records
 the served model name and aliases from the Control service on each rank.
 Both P and D must serve the requested model. If `model` is omitted, they must
@@ -104,8 +104,7 @@ For capacity-first KV placement set `capacity_first_binding` to `true`,
 `kv_aware`. Admission supplies the eligible ranks. The policy compares
 Program reservations plus the uncached prompt. If any price is missing,
 all ranks use the larger of the Program count and the worker's in-flight
-request count. Tied Decode ranks
-rotate within the model pool on successful multi-rank bindings. The Router
+request count. Tied Decode ranks rotate within the model pool on successful multi-rank bindings. The Router
 selects Prefill independently on each turn. A hybrid layout also requires static NIXL workers,
 a KV-aware Prefill policy and an explicit `--pd-pair` allowlist covering
 every P. The allowlist applies to first placement and subsequent turns.
@@ -206,8 +205,7 @@ Rules enforced by the Router:
    after the previous attempt settles.
 3. Select P for the turn. Remote work waits for a P permit and releases
    it after the P body ends. A local D-only attempt skips the P permit.
-   After a guarded local refusal,
-   gRPC selects P again. Once both permits are held, gRPC rechecks the
+   After a guarded local refusal, gRPC selects P again. Once both permits are held, gRPC rechecks the
    selected P's KV cache to account for work saved during the wait.
 4. Hand off P→D. A completed D response can publish a verified warm prefix
    with a single-use lease. A successor checks the source epoch again before

@@ -103,7 +103,6 @@ KV-aware Program binding requires gRPC workers. Scoring uses the same
 post-truncation token IDs as dispatch and does not reserve worker load.
 If a registration changes during scoring, the Router retries placement.
 
-
 ```bash
 curl -fsS http://127.0.0.1:3001/health
 curl -fsS http://127.0.0.1:3001/scheduling/diagnostics | python -m json.tool
@@ -322,7 +321,7 @@ For `agent_hint`, `session_id` becomes both Program ID and session ID, `task_id`
 
 Resume first selects expired force-resume deadlines, then larger request priorities. Within each equal force/priority cohort, a Program paused because it reached `max_segment_rounds` ranks behind other candidates. Rank-local ordering defaults to MRU and can be changed to FCFS, while cross-Rank candidates always use FCFS. Successful resume clears the one-shot yield marker. Priority and yield ordering only change selection order and never grant a new capacity bypass; established force-resume admission behavior remains unchanged.
 
-A new Program waits for capacity under its original queue timeout.
+With capacity-first admission, a new Program waits under its original queue timeout.
 Only bound resumes use force-resume deadlines and segment yield.
 Cancelling a queue head restores the next request's own arrival time and deadline.
 
@@ -333,10 +332,6 @@ including the backend queue threshold and growth reserve. The check replaces
 the Program's own seat and reservation. A return that cannot fit releases
 its idle seat and queues on the same binding so peers can make progress.
 Live turns keep their reservations.
-
-In colocated mode with binding before admission, the queue head uses its
-own output hint or the configured decode buffer. Overlapping turns share the
-largest live output allowance. Any increase requires a capacity check.
 
 Acting Programs hold their seats until TTL expiry, terminal release or capacity repair. Waiting Programs never preempt in-flight work.
 
