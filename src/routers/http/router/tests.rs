@@ -306,6 +306,10 @@ async fn spawn_mock_http_worker(app: axum::Router) -> (String, tokio::task::Join
 }
 
 async fn completion_response_fixture() -> CompletionResponseFixture {
+    completion_response_fixture_for_model(None).await
+}
+
+async fn completion_response_fixture_for_model(model: Option<&str>) -> CompletionResponseFixture {
     let (captured, requests) = tokio::sync::mpsc::unbounded_channel();
     let (responses, pending) = tokio::sync::mpsc::unbounded_channel::<Response>();
     let pending = Arc::new(tokio::sync::Mutex::new(pending));
@@ -325,7 +329,11 @@ async fn completion_response_fixture() -> CompletionResponseFixture {
             }),
         );
     let (url, server) = spawn_mock_http_worker(app).await;
-    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+    let mut worker = BasicWorker::new(url, WorkerType::Regular);
+    if let Some(model) = model {
+        worker = worker.with_labels(HashMap::from([("model_id".into(), model.into())]));
+    }
+    let worker: Arc<dyn Worker> = Arc::new(worker);
     let mut router = create_test_kv_router();
     router.worker_registry.register(worker.clone());
     router.retry_config.max_retries = 0;
@@ -1890,7 +1898,19 @@ async fn completion_worker_errors_preserve_raw_and_release_only_current_load() {
 
 #[tokio::test]
 async fn program_retry_settles_before_readmission_and_cancellation_frees_worker() {
-    let mut fixture = completion_response_fixture().await;
+    for remove_named_worker in [false, true] {
+        check_program_retry(remove_named_worker).await;
+    }
+}
+
+async fn check_program_retry(remove_named_worker: bool) {
+    let mut fixture =
+        completion_response_fixture_for_model(remove_named_worker.then_some("m")).await;
+    let mut fallback = if remove_named_worker {
+        Some(completion_response_fixture().await)
+    } else {
+        None
+    };
     let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
     let router = Arc::get_mut(&mut fixture.router).unwrap();
     router.program_scheduler = Some(scheduler.clone());
@@ -1901,12 +1921,15 @@ async fn program_retry_settles_before_readmission_and_cancellation_frees_worker(
         jitter_factor: 0.0,
         ..Default::default()
     };
+    if let Some(fallback) = &fallback {
+        router.worker_registry.register(fallback.worker.clone());
+    }
     let policy = router.policy_registry.get_default_policy();
     let kv = kv_aware_policy(policy.as_ref()).unwrap();
     let slots = kv.slot_manager().unwrap();
-    let target = kv.target_for_worker(fixture.worker.as_ref());
+    let registry = router.worker_registry.clone();
     let router = fixture.router.clone();
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         let request: CompletionRequest = serde_json::from_value(serde_json::json!({
             "model":"m", "prompt":[1,2,3],
             "vllm_xargs":{"agentic_context":{"program_id":"retry","expected_resume":false}}
@@ -1920,33 +1943,73 @@ async fn program_retry_settles_before_readmission_and_cancellation_frees_worker(
     // A single active generation and one slot must be visible on each dispatch.
     let mut generations = vec![];
     for attempt in 0..2 {
-        tokio::time::timeout(Duration::from_secs(5), fixture.requests.recv())
-            .await
-            .expect("worker dispatch timed out")
-            .unwrap();
-        assert_eq!(fixture.worker.load(), 1);
-        assert_eq!(slots.sample(&target).active_requests, 1);
+        let active = if attempt == 1 {
+            fallback.as_mut().unwrap_or(&mut fixture)
+        } else {
+            &mut fixture
+        };
+        tokio::select! {
+            request = tokio::time::timeout(Duration::from_secs(5), active.requests.recv()) => {
+                request.expect("worker dispatch timed out").expect("worker stopped");
+            }
+            response = &mut task => {
+                panic!("attempt {attempt} ended without dispatch: {}", response.unwrap().status());
+            }
+        }
+        assert_eq!(active.worker.load(), 1);
+        assert_eq!(
+            slots
+                .sample(&kv.target_for_worker(active.worker.as_ref()))
+                .active_requests,
+            1
+        );
         let snapshot = scheduler.diagnostics();
-        assert_eq!(snapshot.ranks.len(), 1);
-        let rank = &snapshot.ranks[0];
+        assert_eq!(
+            snapshot
+                .ranks
+                .iter()
+                .map(|r| r.router_in_flight_requests)
+                .sum::<usize>(),
+            1
+        );
+        let rank = snapshot
+            .ranks
+            .iter()
+            .find(|r| r.target_id == active.worker.url())
+            .unwrap();
         assert_eq!(rank.router_in_flight_requests, 1);
         assert_eq!(rank.programs.len(), 1);
         generations.push(rank.programs[0].generation);
         if attempt == 0 {
-            fixture
+            if remove_named_worker {
+                registry.remove_by_url(active.worker.url()).unwrap();
+            }
+            active
                 .responses
                 .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
                 .unwrap();
         }
     }
-    assert!(generations[1] > generations[0], "{generations:?}");
+    if remove_named_worker {
+        assert_eq!(fixture.worker.load(), 0);
+        assert_eq!(
+            slots
+                .sample(&kv.target_for_worker(fixture.worker.as_ref()))
+                .active_requests,
+            0
+        );
+    } else {
+        assert!(generations[1] > generations[0], "{generations:?}");
+    }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(fixture.worker.load(), 0);
-    assert_eq!(
-        slots.sample(&target),
-        crate::policies::LoadSample::default()
-    );
+    for worker in std::iter::once(&fixture.worker).chain(fallback.iter().map(|f| &f.worker)) {
+        assert_eq!(worker.load(), 0);
+        assert_eq!(
+            slots.sample(&kv.target_for_worker(worker.as_ref())),
+            crate::policies::LoadSample::default()
+        );
+    }
     let snapshot = scheduler.diagnostics();
     assert_eq!(snapshot.retained_requests, 0);
     assert!(snapshot

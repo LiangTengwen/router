@@ -1184,15 +1184,18 @@ impl Router {
         &self,
         headers: Option<&HeaderMap>,
         typed_req: &T,
+        model_id: Option<&str>,
         endpoint: &str,
         arrival: &ProgramArrival<'_>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
         let Some(scheduler) = &self.program_scheduler else {
             return Ok(None);
         };
-        // Retries refresh the members of the original pool. Re-resolving the
-        // model name here could silently switch a named request to a fallback.
-        let model_pool = arrival.model_pool;
+        let kv_binding = scheduler.uses_kv_aware_binding();
+        // Keep KV retries in the original pool. Legacy retries resolve the
+        // current pool again so a removed model can use the existing fallback.
+        let legacy_pool = (!kv_binding).then(|| self.resolved_program_model_pool(model_id));
+        let model_pool = legacy_pool.as_ref().unwrap_or(arrival.model_pool);
         let identity = match arrival.identity {
             ProgramIdentityLookup::ResolveOnAdmission => {
                 self.resolved_program_identity(headers, typed_req, model_pool)?
@@ -1203,7 +1206,7 @@ impl Router {
             return Ok(None);
         };
         let input_text = typed_req.extract_text_for_program_scheduling();
-        let scorer = if scheduler.uses_kv_aware_binding() {
+        let scorer = if kv_binding {
             let (lora_name, cache_salt) = typed_req.cache_identity();
             Some(ProgramPlacement {
                 router: self,
@@ -1997,7 +2000,7 @@ impl Router {
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
                 let program_completion = match self
-                    .acquire_program_completion(headers, typed_req, route, arrival)
+                    .acquire_program_completion(headers, typed_req, model_id, route, arrival)
                     .await
                 {
                     Ok(completion) => completion,
