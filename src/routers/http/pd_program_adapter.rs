@@ -382,10 +382,6 @@ impl PdProgramRuntime {
             default_output,
             prepared_tokens.is_some(),
         );
-        let routing_text = self
-            .scheduler
-            .uses_cache_aware_binding()
-            .then(|| program_prefix(request, path, prepared_prompts));
         self.scheduler.sync_targets(identity.model_pool(), targets);
         let dispatch = self
             .scheduler
@@ -393,7 +389,8 @@ impl PdProgramRuntime {
                 identity,
                 crate::program_core::ContextTokens::estimated(tokens),
                 targets,
-                routing_text,
+                // Keep legacy Decode binding independent of the request prefix.
+                None,
                 scorer,
                 eligibility,
             )
@@ -600,18 +597,6 @@ impl Drop for PdProgramRuntime {
         if let Some(observer) = &self.prefill_observer {
             observer.abort();
         }
-    }
-}
-
-/// HTTP uses the protocol's content key, ignoring generation options. Prepared
-/// requests must use exactly the post-truncation token sequence sent to the Engine.
-pub(super) fn program_prefix(request: &Value, path: &str, prepared: Option<&[Vec<u32>]>) -> String {
-    use crate::protocols::spec::cache_routing;
-    match prepared {
-        None => cache_routing::for_route(request, path),
-        Some(batch) => batch
-            .first()
-            .map_or_else(String::new, |ids| cache_routing::token_ids(ids)),
     }
 }
 
@@ -1254,29 +1239,6 @@ mod tests {
         let completion =
             ProgramCompletion::new(scheduler.clone(), dispatch, estimator, calibration);
         (scheduler, completion)
-    }
-
-    #[test]
-    fn program_prefix_tracks_the_http_route_or_prepared_grpc_sequence() {
-        use crate::protocols::spec::cache_routing;
-        let completion = "/v1/completions";
-        let chat = "/v1/chat/completions";
-        let body =
-            json!({"model":"m","prompt":[1,2,3], "messages":[{"role":"user","content":"hello"}]});
-        let key = program_prefix(&body, completion, None);
-        assert_eq!(key, cache_routing::token_ids(&[1, 2, 3]));
-        assert_eq!(
-            key,
-            program_prefix(&json!({"prompt":[1,2,3],"max_tokens":77}), completion, None)
-        );
-        let chat_key = program_prefix(&body, chat, None);
-        assert!(!chat_key.is_empty());
-        assert_ne!(chat_key, key);
-        assert_eq!(
-            program_prefix(&body, completion, Some(&[vec![2, 3]])),
-            cache_routing::token_ids(&[2, 3])
-        );
-        assert!(program_prefix(&body, completion, Some(&[])).is_empty());
     }
 
     #[test]
