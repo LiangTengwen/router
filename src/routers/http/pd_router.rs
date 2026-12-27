@@ -5440,6 +5440,28 @@ mod admission_tests {
                 )
             })
             .is_none());
+        let aliased = |url: &str, role| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), role).with_labels(HashMap::from([
+                    ("model_id".into(), "model-a".into()),
+                    ("served_model_aliases".into(), "alias-a".into()),
+                ])),
+            )
+        };
+        let p = [aliased(
+            "grpc://p:50051",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )];
+        let d = [aliased("grpc://d:50051", WorkerType::Decode)];
+        assert!(manager
+            .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &ctx("alias-a"), true))
+            .is_none());
+        let (_, attempt) = manager
+            .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &ctx("model-a"), true))
+            .unwrap();
+        drop(attempt);
         assert!(manager.snapshot().is_empty());
     }
 

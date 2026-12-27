@@ -226,8 +226,6 @@ pub(crate) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> boo
     model_id.is_none_or(|model| {
         worker.model_id() == crate::core::worker::UNLABELED_WORKER_MODEL_ID
             || worker.model_id() == model
-            || (crate::backend::is_grpc_url(worker.url())
-                && crate::kv_index::discovery::worker_serves_base_model(worker, model))
     })
 }
 
