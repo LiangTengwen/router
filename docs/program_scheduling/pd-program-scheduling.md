@@ -101,9 +101,9 @@ configuration keeps binding before admission and queue reservations disabled.
 For capacity-first KV placement set `capacity_first_binding` to `true`,
 `binding_strategy` to `kv_aware`, and the effective Decode policy to
 `kv_aware`. Admission supplies the eligible ranks. The policy compares
-Program reservations, pending and active native context, and the new
-uncached prompt. It falls back to request counts for the entire pool when
-any price or native prompt length is missing. Tied Decode ranks
+Program reservations plus the uncached prompt. If any price is missing,
+all ranks use the larger of the Program count and the worker's in-flight
+request count. Tied Decode ranks
 rotate within the model pool on successful multi-rank bindings. The Router
 selects Prefill independently on each turn. A hybrid layout also requires static NIXL workers,
 a KV-aware Prefill policy and an explicit `--pd-pair` allowlist covering

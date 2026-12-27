@@ -16,27 +16,22 @@ use std::sync::Arc;
 pub(crate) fn recommend_program_decode(
     eligible: &[(&ProgramBindingCandidate, Arc<dyn Worker>)],
     prices: Option<&std::collections::HashMap<String, u64>>,
-    loads: &[StageLoad],
 ) -> Vec<String> {
     if let [(rank, _)] = eligible {
         return vec![rank.target_id.clone()];
     }
     let priced: Option<Vec<_>> = eligible
         .iter()
-        .zip(loads)
-        .map(|((rank, worker), load)| {
+        .map(|(rank, worker)| {
             let marginal = *prices?.get(worker.url())?;
-            let projected = (rank.accounted_tokens as u64)
-                .saturating_add(load.tokens?)
-                .saturating_add(marginal);
+            let projected = (rank.accounted_tokens as u64).saturating_add(marginal);
             Some((projected, marginal))
         })
         .collect();
     let scores = priced.unwrap_or_else(|| {
         eligible
             .iter()
-            .zip(loads)
-            .map(|((rank, _), load)| (rank.accounted_programs.max(load.requests) as u64, 0))
+            .map(|(rank, worker)| (rank.accounted_programs.max(worker.load()) as u64, 0))
             .collect()
     });
     // Preserve candidate order. Concurrent recommendations rotate only when
@@ -192,38 +187,24 @@ mod tests {
             (warm.target_id.clone(), 0),
             (idle.target_id.clone(), 64),
         ]);
-        let loads = |native| {
-            vec![
-                StageLoad {
-                    requests: 1,
-                    tokens: native,
-                },
-                StageLoad {
-                    requests: 0,
-                    tokens: Some(0),
-                },
-            ]
-        };
         assert_eq!(
-            recommend_program_decode(&pool, Some(&prices), &loads(Some(0))),
+            recommend_program_decode(&pool, Some(&prices)),
             ["grpc://warm"]
         );
-        for native in [Some(60_000), None] {
-            assert_eq!(
-                recommend_program_decode(&pool, Some(&prices), &loads(native)),
-                ["grpc://idle"]
-            );
-        }
         prices.insert(idle.target_id.clone(), 0);
         assert_eq!(
-            recommend_program_decode(&pool, Some(&prices), &loads(Some(0))),
+            recommend_program_decode(&pool, Some(&prices)),
             ["grpc://warm", "grpc://idle"]
         );
         prices.remove(&idle.target_id);
         assert_eq!(
-            recommend_program_decode(&pool, Some(&prices), &loads(Some(0))),
-            [idle.target_id]
+            recommend_program_decode(&pool, Some(&prices)),
+            ["grpc://idle"]
         );
+        for _ in 0..4 {
+            pool[1].1.increment_load();
+        }
+        assert_eq!(recommend_program_decode(&pool, None), ["grpc://warm"]);
     }
 
     #[test]

@@ -145,16 +145,9 @@ impl SessionRankScorer for ProgramDecode<'_> {
             }
             None => None,
         };
-        // Never take the load lock while holding a KV source read guard.
-        // Local prefill validates the same sources under the load lock.
-        let loads = self
-            .runtime
-            .pd_router
-            .pd_load
-            .program_decode_loads(&workers);
         let proposal = {
             let prices = prepared.as_ref().map(|prices| prices.validate(&workers));
-            pd::recommend_program_decode(&eligible, prices.as_ref().map(|p| p.tokens()), &loads)
+            pd::recommend_program_decode(&eligible, prices.as_ref().map(|p| p.tokens()))
         };
         let registry = self.runtime.pd_router.worker_registry.clone();
         // Recheck every candidate after async pricing and the winner at commit.
