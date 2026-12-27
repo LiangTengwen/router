@@ -123,11 +123,21 @@ impl PdProgramRuntime {
         let observation_scheduler = scheduler.clone();
         let workers = ctx.worker_registry.clone();
         let dp_size = ctx.router_config.intra_node_data_parallel_size;
+        let grpc = !discovery
+            && workers
+                .get_decode_workers()
+                .iter()
+                .any(|w| crate::backend::is_grpc_url(w.url()));
+        let pressure_urls = if grpc {
+            scheduler.metrics_base_urls()
+        } else {
+            Default::default()
+        };
         let provider = VllmMetricsObservationProvider::new(
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
         )
-        .with_metrics_base_urls(scheduler.metrics_base_urls());
+        .with_metrics_base_urls(pressure_urls.clone());
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -195,7 +205,6 @@ impl PdProgramRuntime {
         let pressure_workers = workers.clone();
         let pressure_services = services.clone();
         let pressure_client = ctx.client.clone();
-        let pressure_urls = scheduler.metrics_base_urls();
         let pressure_scheduler = scheduler.clone();
         let pressure_interval =
             Duration::from_secs_f64(config.pd.prefill_kv_window_seconds.max(1.0));
@@ -250,11 +259,6 @@ impl PdProgramRuntime {
         let prefill_gates = Arc::new(Mutex::new(HashMap::<String, Arc<Semaphore>>::new()));
         let observer_gates = prefill_gates.clone();
         let prefill_limit = config.pd.max_prefill_requests_per_target;
-        let grpc = !discovery
-            && workers
-                .get_decode_workers()
-                .iter()
-                .any(|w| crate::backend::is_grpc_url(w.url()));
         let observer = tokio::spawn(async move {
             let mut interval = tokio::time::interval(observation_scheduler.metrics_interval());
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
