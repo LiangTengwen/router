@@ -325,6 +325,23 @@ impl<'a> Arrival<'a> {
                 pending_output_prediction = Some(pending);
             }
 
+            // Shadow rollout samples the prepared counterfactual once the
+            // decision state reflects this arrival.
+            if let Some(shadow_tokens) = context.shadow_tokens() {
+                if let Some(target_id) = state
+                    .decisions
+                    .get(&reference)
+                    .and_then(|decision| decision.last_target.clone())
+                {
+                    ledger.record_shadow_admission(
+                        state,
+                        &reference,
+                        &target_id,
+                        arrived_at,
+                        shadow_tokens,
+                    );
+                }
+            }
             let current_tokens = state.decisions[&reference]
                 .private_tokens(ledger.config.progress_ttl.decode_buffer_tokens);
             if let Some(placement) = state
@@ -349,16 +366,6 @@ impl<'a> Arrival<'a> {
             } else if assigns_home || state.runtime.is_front(&handle) {
                 // A tail arrival can restore the home of a detached legacy head.
                 ledger.queue_head(state, &reference);
-            }
-            // Sample once after the queue and its force deadline reflect this arrival.
-            if let Some(shadow_tokens) = context.shadow_tokens() {
-                ledger.record_shadow_admission(
-                    state,
-                    &identity,
-                    &reference,
-                    arrived_at,
-                    shadow_tokens,
-                );
             }
             if ledger.config.binding_only {
                 ledger.activate_binding_only(state, &reference);

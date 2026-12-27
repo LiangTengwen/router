@@ -272,10 +272,7 @@ useful. It keeps estimated scheduling decisions indefinitely, even after a
 fingerprint verifies, and records how prepared counts would change queued
 front admissions. Counterfactuals use the same rank admission plan (count, low
 watermark, growth reserve, and batch-gain); the results appear in
-`vllm_router_agent_aware_context_token_shadow_total`. Before capacity-first
-binding, each eligible rank gets one sample for the arriving queue head,
-including when the estimate fits nowhere. Scoring retries add no samples.
-Shadow still prepares
+`vllm_router_agent_aware_context_token_shadow_total`. Shadow still prepares
 facts and collects Engine usage, including the streaming usage handling below;
 enabling HTTP text preparation in shadow has the same second-tokenization cost.
 
