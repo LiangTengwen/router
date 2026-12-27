@@ -723,16 +723,18 @@ impl std::fmt::Debug for PdAttempt {
 /// of the attempt handle. The last attempt clone separately cleans up P.
 struct DecodeBodyGuard {
     attempt: PdAttempt,
-    cleanup: Option<tokio::sync::oneshot::Receiver<()>>,
+    cleanup: Option<(tokio::runtime::Handle, tokio::sync::oneshot::Receiver<()>)>,
 }
 
 impl Drop for DecodeBodyGuard {
     fn drop(&mut self) {
-        if let Some(mut done) = self.cleanup.take() {
+        if let Some((runtime, mut done)) = self.cleanup.take() {
             if matches!(
                 done.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ) {
+                // The client may drop its response on a non-runtime thread.
+                let _context = runtime.enter();
                 self.attempt.drain_leg(Stage::Decode, done);
                 return;
             }
@@ -952,7 +954,7 @@ impl PdAttempt {
         let (rpc, done) = crate::backend::grpc::track_leg(rpc);
         let guard = DecodeBodyGuard {
             attempt: self.clone(),
-            cleanup: Some(done),
+            cleanup: Some((tokio::runtime::Handle::current(), done)),
         };
         let response = rpc.await;
         if response

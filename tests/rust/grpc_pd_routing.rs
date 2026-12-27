@@ -563,7 +563,8 @@ async fn grpc_program_holds_decode_permit_until_abort_finishes() {
     let first = worker_change_turn("first", &[1, 2, 3], true);
     let response = router.route_completion(None, &first, None).await;
     assert!(response.status().is_success());
-    drop(response);
+    // An embedding caller may drop the body outside the routing runtime.
+    std::thread::spawn(move || drop(response)).join().unwrap();
     wait_for_abort(&decode, &decode.captured()[0].request_id).await;
     assert_eq!(d.load(), 1);
     let next = worker_change_turn("next", &[4, 5, 6], true);
