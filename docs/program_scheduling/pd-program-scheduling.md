@@ -16,9 +16,7 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 
 A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
 
-Static HTTP pools with capacity-first binding or P/D placement enabled use the base model names and aliases reported at registration.
-Once any P or D reports a name, only verified workers can serve Program turns.
-Pools where no worker reports model names retain legacy routing.
+Static gRPC Program placement checks the model and aliases reported by both workers.
 
 What this feature does **not** claim:
 
@@ -112,19 +110,19 @@ every P. The allowlist applies to first placement and subsequent turns.
 Service discovery, warm remote reads, LocalAppend and warm automatic TTL
 require HTTP P/D workers. The Router rejects incompatible configurations.
 KV-aware Program binding, queued Prefill reservations, recompute weighting
-and Decode request limits require static P/D pools.
+and Decode request limits require static gRPC P/D pools. HTTP Program requests use the existing selection and admission path.
+The gRPC path excludes `cache_aware` Prefill and supports cold Progress-TTL.
 
 ### Queue accounting and local prefill
 
-With static P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
+With static gRPC P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
 work waiting for D or P permits. vLLM service discovery requires this option
 to be disabled. Before gRPC dispatch, the Router rechecks the selected P's
 KV index using the prepared token IDs and charges the updated estimate.
 Worker progress messages then correct the remaining work. When using KV-aware P
 routing on static workers, `pd.prefill_recompute_weight` scales the estimated
 uncached tokens for ranking even when queue reservations are disabled.
-The active ledger tracks the unweighted work, including remote fallback
-after a LocalAppend refusal.
+The active ledger tracks unweighted work.
 
 Each Prefill rank grants execution permits in FIFO order. A cancelled gRPC
 Prefill keeps its permit until abort cleanup finishes. Cancelling sequential
@@ -205,7 +203,7 @@ Rules enforced by the Router:
    after the previous attempt settles.
 3. Select P for the turn. Remote work waits for a P permit and releases
    it after the P body ends. A local D-only attempt skips the P permit.
-   HTTP fallback reuses the selected P. After a guarded local refusal,
+   After a guarded local refusal,
    gRPC selects P again. Once both permits are held, gRPC rechecks the
    selected P's KV cache to account for work saved during the wait.
 4. Hand off P→D. A completed D response can publish a verified warm prefix

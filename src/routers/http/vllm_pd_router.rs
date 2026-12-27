@@ -1516,12 +1516,10 @@ impl VllmPDRouter {
             discovery,
             self.runtime.intra_node_data_parallel_size,
         );
-        // Discovery registrations have no model labels or WorkerRegistry entries.
-        let eligibility = (!discovery).then(|| {
+        let eligibility = prompts.map(|_| {
             Arc::new(program_decode::ProgramEligibility::new(
                 &self.runtime,
                 request,
-                prompts.is_some(),
             )) as Arc<dyn crate::program_core::binding::ProgramTargetEligibility>
         });
         let scorer = program_decode::ProgramDecode {
@@ -1617,8 +1615,6 @@ impl PdRuntime {
 
     /// P is chosen anew for every admitted turn so D continuity cannot pin a
     /// prefill worker.
-    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn select_program_prefill(
         &self,
         candidates: &[ProgramPrefillCandidate],
@@ -1686,29 +1682,9 @@ impl PdRuntime {
         (request_text, policy_headers)
     }
 
-    /// Discovery rebuilds worker objects on lookup. Snapshot the registration
-    /// owners before selection. Heartbeats keep them alive, replacements do not.
-    fn discovery_program_guard(&self, decode_id: &str) -> impl Fn(&str) -> bool {
-        let prefill = self
-            .service_registry
-            .registrations(ServiceType::Prefill)
-            .into_iter()
-            .map(|(url, owner, _)| (pd_program_adapter::discovered_target(&url).id, owner))
-            .collect::<HashMap<_, _>>();
-        let decode = pd_program_adapter::decode_registration_owners(
-            &self.service_registry,
-            self.intra_node_data_parallel_size,
-        )
-        .remove(decode_id);
-        move |prefill_id| {
-            prefill
-                .get(prefill_id)
-                .zip(decode.as_ref())
-                .is_some_and(|(p, d)| p.strong_count() > 0 && d.strong_count() > 0)
-        }
-    }
-
-    /// gRPC only uses static worker registrations.
+    /// Resolve the bound endpoints after a capacity wait. Static pools only
+    /// accept the exact registrations scored; discovery rebuilds fresh worker
+    /// handles for the still-registered target IDs.
     fn live_program_targets(
         &self,
         prefill_id: &str,
@@ -1716,14 +1692,31 @@ impl PdRuntime {
         prefill_worker: &Arc<dyn Worker>,
         decode_worker: &Arc<dyn Worker>,
     ) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>)> {
+        if self.use_discovery {
+            let selected_registrations = self
+                .service_registry
+                .registrations(ServiceType::Prefill)
+                .into_iter()
+                .filter(|(address, _, _)| {
+                    pd_program_adapter::discovered_target(address).id == prefill_id
+                })
+                .collect();
+            let prefill = self
+                .discovery_candidates(selected_registrations, ServiceType::Prefill)
+                .ok()?
+                .into_iter()
+                .find(|worker| worker.url() == prefill_worker.url() && worker.is_available())?;
+            let decode = self.program_decode_worker(decode_id)?;
+            return Some((prefill, decode));
+        }
         if !prefill_worker.is_available() || !decode_worker.is_available() {
             return None;
         }
         let registry = &self.pd_router.worker_registry;
         (registry.is_current(prefill_worker)
             && registry.is_current(decode_worker)
-            && prefill_worker.url() == prefill_id
-            && decode_worker.url() == decode_id)
+            && pd_program_adapter::worker_target(prefill_worker).id == prefill_id
+            && pd_program_adapter::worker_target(decode_worker).id == decode_id)
             .then(|| (prefill_worker.clone(), decode_worker.clone()))
     }
 }
@@ -1956,6 +1949,19 @@ impl VllmPDRouter {
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
         if let Some(program) = &ctx.router_config.program_scheduling {
+            program.validate_pd_transport(
+                !prefill_urls.is_empty()
+                    && !decode_urls.is_empty()
+                    && prefill_urls
+                        .iter()
+                        .all(|(url, _)| crate::backend::is_grpc_url(url))
+                    && decode_urls
+                        .iter()
+                        .all(|url| crate::backend::is_grpc_url(url)),
+                ctx.router_config
+                    .mode
+                    .get_prefill_policy(&ctx.router_config.policy),
+            )?;
             program.validate_pd_discovery(
                 discovery_address.is_some()
                     || ctx.router_config.enable_igw
@@ -2720,18 +2726,16 @@ mod tests {
             );
         };
         register("d:8000@1", 2);
-        let (prefill_id, _) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
+        let (prefill_id, prefill) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
         let decode_id = pd_program_adapter::discovered_target("d:8000@1").id;
-        let live = runtime.discovery_program_guard(&decode_id);
-        assert!(live(&prefill_id));
-        register("d:8000@1", 2);
-        assert!(!live(&prefill_id), "same URL, different registration");
-        let live = runtime.discovery_program_guard(&decode_id);
+        let decode = runtime.program_decode_worker(&decode_id).unwrap();
+        let live = || runtime.live_program_targets(&prefill_id, &decode_id, &prefill, &decode);
+        assert!(live().is_some());
 
         // The same pinned address now reports a smaller DP size than the router default.
         register("d:8000@1", 1);
         register("other:8000@0", 1);
-        assert!(!live(&prefill_id), "the admitted rank no longer exists");
+        assert!(live().is_none(), "the admitted rank no longer exists");
         assert_eq!(
             pd_program_adapter::discovered_decode_instances(registry, 2),
             [("other:8000@0".to_owned(), "d-zmq".to_owned())]
@@ -2756,9 +2760,9 @@ mod tests {
             "decode-zmq".into(),
             ServiceType::Decode,
         );
-        let (prefill_id, _) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
+        let (prefill_id, prefill) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
         let decode_id = pd_program_adapter::discovered_target("decode:8000").id;
-        let live = runtime.discovery_program_guard(&decode_id);
+        let decode = runtime.program_decode_worker(&decode_id).unwrap();
 
         // The pool changes after selection while the turn waits for a permit.
         registry.register_service(
@@ -2767,17 +2771,20 @@ mod tests {
             ServiceType::Prefill,
         );
         assert!(runtime.program_prefill_candidates().is_err());
-        assert!(
-            live(&prefill_id),
-            "an unrelated invalid rank must not reject the selected pair"
-        );
+        let (live_prefill, live_decode) = runtime
+            .live_program_targets(&prefill_id, &decode_id, &prefill, &decode)
+            .expect("an unrelated invalid rank must not reject the selected pair");
+        assert_eq!(live_prefill.url(), prefill.url());
+        assert_eq!(live_decode.url(), decode.url());
 
         registry.register_service(
             "prefill:8000@1".into(),
             "prefill-zmq".into(),
             ServiceType::Prefill,
         );
-        assert!(!live(&prefill_id));
+        assert!(runtime
+            .live_program_targets(&prefill_id, &decode_id, &prefill, &decode)
+            .is_none());
     }
 
     #[tokio::test]

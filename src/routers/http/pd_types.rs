@@ -409,9 +409,7 @@ impl PdLoadManager {
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
     ) -> PdAttempt {
-        let work = ProgramWork::default();
-        self.admit_program(prefill_worker, decode_worker, false, None, None, work)
-            .expect("unreserved Program admission cannot lose a lease")
+        self.admit_program(prefill_worker, decode_worker, false, None)
     }
 
     /// Charge a P/D pair the caller already bound.
@@ -429,18 +427,17 @@ impl PdLoadManager {
         decode_worker: Arc<dyn Worker>,
         local_append: bool,
         prefill_trace: Option<KvDecisionTrace>,
-        reservation: Option<QueuedPrefill>,
-        work: ProgramWork,
-    ) -> Option<PdAttempt> {
+    ) -> PdAttempt {
         self.admit_program_if(
             prefill_worker,
             decode_worker,
             local_append,
             prefill_trace,
-            reservation,
-            work,
+            None,
+            ProgramWork::default(),
             |_, _| Some(()),
         )
+        .expect("unreserved admission")
     }
 
     /// Hold the validator's evidence through the ledger commit. Release it
@@ -844,11 +841,7 @@ impl PdAttempt {
             && check(&self.0.loads.lock())
     }
 
-    pub(super) fn activate_local_fallback(
-        &self,
-        missing_tokens: Option<u64>,
-        mut reservation: Option<QueuedPrefill>,
-    ) -> bool {
+    pub(super) fn activate_local_fallback(&self) -> bool {
         let mut state = self.0.state.lock();
         if state.prefill || !matches!(state.decode, DecodeState::Pending | DecodeState::Active) {
             return false;
@@ -857,21 +850,15 @@ impl PdAttempt {
             return false;
         };
         let mut loads = self.0.loads.lock();
-        if let Some(lease) = reservation.as_mut() {
-            if lease.activate(&self.0.loads, &mut loads, worker).is_none() {
-                return false;
-            }
-        }
         let key = &self.0.prefill;
         let load = loads
             .active
             .entry((Stage::Prefill, key.clone()))
             .or_default();
-        let tokens = load.charge_prefill(missing_tokens);
+        load.charge_prefill(None);
         load.publish(Stage::Prefill, key);
         worker.increment_load();
         worker.increment_processed();
-        state.prefill_tokens = tokens;
         state.prefill = true;
         true
     }
@@ -1105,20 +1092,16 @@ mod tests {
         ));
         let d: Arc<dyn Worker> = Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode));
         let manager = PdLoadManager::default();
-        let work = ProgramWork::default();
-        let attempt = manager
-            .admit_program(p.clone(), d.clone(), true, None, None, work)
-            .unwrap();
+        let attempt = manager.admit_program(p.clone(), d.clone(), true, None);
         attempt.begin_decode();
         assert_eq!((p.load(), p.processed_requests(), d.load()), (0, 0, 1));
-        assert!(attempt.activate_local_fallback(Some(11), None));
-        assert!(!attempt.activate_local_fallback(Some(12), None));
-        assert_eq!(attempt.prefill_token_charge(), Some(11));
+        assert!(attempt.activate_local_fallback());
+        assert!(!attempt.activate_local_fallback());
         assert_eq!((p.load(), p.processed_requests(), d.load()), (1, 1, 1));
         attempt.finish_prefill();
         assert_eq!((p.load(), d.load()), (0, 1));
         attempt.release();
-        assert!(!attempt.activate_local_fallback(Some(11), None));
+        assert!(!attempt.activate_local_fallback());
         assert_eq!((p.load(), d.load()), (0, 0));
     }
 

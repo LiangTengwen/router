@@ -58,7 +58,6 @@ pub(super) struct PdProgramExecution {
     prefill_limit: usize,
     decode_gates: RequestGates,
     decode_priority_chunk_tokens: u32,
-    pub needs_decode_priority_cost: bool,
     pub worker_check_interval: Duration,
     pub reserve_prefill_work: bool,
     pub prefill_recompute_weight: u32,
@@ -319,7 +318,6 @@ impl PdProgramRuntime {
                 decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
                 guarded_local_prefill: config.pd.guarded_local_prefill,
                 worker_check_interval: scheduler.metrics_interval().min(Duration::from_millis(100)),
-                needs_decode_priority_cost: config.pd.decode_priority_max_wait_seconds > 0,
                 reserve_prefill_work: config.pd.reserve_prefill_work,
                 prefill_recompute_weight: config.pd.prefill_recompute_weight,
                 queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
@@ -437,11 +435,7 @@ impl PdProgramExecution {
         let remaining = self
             .queue_deadline(dispatch)
             .saturating_duration_since(tokio::time::Instant::now());
-        // Reuse admission's estimate for ordering when HTTP text has no measured cost.
-        let context = work.context_tokens.or_else(|| {
-            self.needs_decode_priority_cost
-                .then(|| dispatch.context_tokens() as u64)
-        });
+        let context = work.context_tokens;
         let cost = Cost::new(
             work.missing_tokens.or(context),
             context,
@@ -770,7 +764,7 @@ pub(super) fn decode_targets(
     discovery: bool,
     dp_size: usize,
 ) -> Vec<ProgramTarget> {
-    let mut targets: Vec<_> = if discovery {
+    if discovery {
         discovered_decode_instances(services, dp_size)
             .iter()
             .map(|(url, _)| discovered_target(url))
@@ -782,18 +776,7 @@ pub(super) fn decode_targets(
             .filter(|w| w.is_available())
             .map(worker_target)
             .collect()
-    };
-    // IGW and service discovery can bypass static registration checks.
-    // Exclude the entire conflicting endpoint until the ambiguity is gone.
-    let conflicts = crate::core::worker_registry::overlapping_ranks(
-        targets.iter().map(|t| (t.base_url.as_str(), t.dp_rank)),
-    );
-    if !conflicts.is_empty() {
-        targets.retain(|t| {
-            !conflicts.contains(&crate::core::worker_registry::pd_base_url(&t.base_url))
-        });
     }
-    targets
 }
 
 fn prefill_base_urls(
@@ -1046,30 +1029,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn overlapping_decode_registrations_do_not_create_independent_targets() {
-        let workers = WorkerRegistry::new();
-        let services = ServiceRegistry::new();
-        for url in ["http://d", "http://d@0", "http://ok@0", "http://ok@1"] {
-            workers.register(Arc::new(BasicWorker::new(url.into(), WorkerType::Decode)));
-            services.register_test_instance(
-                url.into(),
-                "zmq".into(),
-                ServiceType::Decode,
-                1,
-                Some(if url.starts_with("http://ok") { 2 } else { 1 }),
-            );
-        }
-        for discovery in [false, true] {
-            let mut ids: Vec<_> = decode_targets(&workers, &services, discovery, 1)
-                .into_iter()
-                .map(|t| t.id)
-                .collect();
-            ids.sort();
-            assert_eq!(ids, ["http://ok@0", "http://ok@1"]);
-        }
-    }
-
-    #[test]
     fn decode_target_is_resolved_from_live_discovery_after_admission() {
         let services = ServiceRegistry::new();
         services.register_test_instance(
@@ -1251,7 +1210,6 @@ mod tests {
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
             guarded_local_prefill: false,
-            needs_decode_priority_cost: false,
             worker_check_interval: Duration::from_millis(10),
             reserve_prefill_work: false,
             prefill_recompute_weight: 1,

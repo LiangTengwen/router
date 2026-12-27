@@ -15,13 +15,10 @@ pub(super) struct ProgramEligibility {
     registry: Arc<WorkerRegistry>,
     kv_state: Option<Arc<PdKvState>>,
     model: Option<String>,
-    grpc: bool,
-    discovery: bool,
-    unlabeled: parking_lot::Mutex<Option<(u64, bool)>>,
 }
 
 impl ProgramEligibility {
-    pub(super) fn new(runtime: &PdRuntime, request: &Value, grpc: bool) -> Self {
+    pub(super) fn new(runtime: &PdRuntime, request: &Value) -> Self {
         Self {
             registry: runtime.pd_router.worker_registry.clone(),
             kv_state: runtime.pd_router.kv_state.clone(),
@@ -29,44 +26,14 @@ impl ProgramEligibility {
                 .get("model")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            grpc,
-            discovery: runtime.use_discovery,
-            unlabeled: Default::default(),
         }
-    }
-
-    // One scan per registry revision, even when admission revisits every D.
-    fn unlabeled_pool(&self) -> bool {
-        let mut cached = self.unlabeled.lock();
-        let revision = self.registry.revision();
-        if let Some((_, result)) = cached.filter(|(rev, _)| *rev == revision) {
-            return result;
-        }
-        let result = !self.registry.any_worker(|w| {
-            matches!(
-                w.worker_type(),
-                WorkerType::Prefill { .. } | WorkerType::Decode
-            ) && worker_base_model_names(w).next().is_some()
-        });
-        *cached = Some((revision, result));
-        result
     }
 
     fn compatible(&self, worker: &dyn Worker, decode: Option<&dyn Worker>) -> bool {
-        if !worker.is_available() || crate::backend::is_grpc_url(worker.url()) != self.grpc {
+        if !worker.is_available() || !crate::backend::is_grpc_url(worker.url()) {
             return false;
         }
-        let mut names = worker_base_model_names(worker).peekable();
-        if names.peek().is_none() {
-            // Legacy HTTP may lack /v1/models. Recheck the live pool on D
-            // after waits. P is visited inside any_worker, so use the checked D.
-            return !self.grpc
-                && (self.discovery
-                    || match decode {
-                        Some(d) => worker_base_model_names(d).next().is_none(),
-                        None => self.unlabeled_pool(),
-                    });
-        }
+        let mut names = worker_base_model_names(worker);
         match self.model.as_deref() {
             Some(model) => names.any(|name| name == model),
             None => decode.is_none_or(|d| names.any(|name| worker_serves_base_model(d, name))),
@@ -112,8 +79,7 @@ impl SessionRankScorer for ProgramDecode<'_> {
         &self,
         candidates: &[ProgramBindingCandidate],
     ) -> Result<Option<Recommendation>, ScheduleError> {
-        let eligibility =
-            ProgramEligibility::new(self.runtime, self.request, self.prompts.is_some());
+        let eligibility = ProgramEligibility::new(self.runtime, self.request);
         let eligible: Vec<_> = candidates
             .iter()
             .filter_map(|rank| {

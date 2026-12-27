@@ -2,7 +2,7 @@ use super::*;
 use crate::program_core::ProgramBindingStrategy;
 
 impl ProgramSchedulingConfig {
-    pub(crate) fn uses_pd_placement(&self) -> bool {
+    fn uses_pd_placement(&self) -> bool {
         self.binding_strategy == ProgramBindingStrategy::KvAware
             || self.pd.reserve_prefill_work
             || self.pd.prefill_recompute_weight != 1
@@ -12,6 +12,28 @@ impl ProgramSchedulingConfig {
     pub(crate) fn validate_pd_discovery(&self, dynamic: bool) -> Result<(), String> {
         if dynamic && self.uses_pd_placement() {
             return Err("KV-aware Program placement, Prefill work accounting and Decode limits require static P/D workers".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_pd_transport(
+        &self,
+        grpc: bool,
+        prefill: &PolicyConfig,
+    ) -> Result<(), String> {
+        if !grpc
+            && (self.uses_pd_placement()
+                || self.pd.guarded_local_prefill
+                || self.pd.progress_ttl
+                || self.capacity_first_binding)
+        {
+            return Err(
+                "Program placement, Progress-TTL and execution limits require gRPC P/D workers"
+                    .into(),
+            );
+        }
+        if grpc && matches!(prefill, PolicyConfig::CacheAware { .. }) {
+            return Err("gRPC Program scheduling does not support cache_aware Prefill".into());
         }
         Ok(())
     }
@@ -873,7 +895,16 @@ impl ConfigValidator {
                 ..
             } = &config.mode
             {
-                if config.connection_mode == ConnectionMode::Grpc
+                let grpc = prefill_urls
+                    .iter()
+                    .any(|(url, _)| crate::backend::is_grpc_url(url))
+                    || decode_urls
+                        .iter()
+                        .any(|url| crate::backend::is_grpc_url(url));
+                program
+                    .validate_pd_transport(grpc, config.mode.get_prefill_policy(&config.policy))
+                    .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
+                if (grpc || config.connection_mode == ConnectionMode::Grpc)
                     && (decode_urls.is_empty()
                         || prefill_urls.is_empty()
                         || !decode_urls
@@ -1334,6 +1365,28 @@ mod tests {
         assert!(program.pd.reserve_prefill_work);
         assert_eq!(program.pd.prefill_recompute_weight, 8);
         config.program_scheduling = Some(program);
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("gRPC P/D"));
+        if let RoutingMode::VllmPrefillDecode {
+            prefill_urls,
+            decode_urls,
+            ..
+        } = &mut config.mode
+        {
+            prefill_urls[0].0 = "grpc://prefill:50051".into();
+            decode_urls[0] = "grpc://decode:50051".into();
+        }
+        config
+            .program_scheduling
+            .as_mut()
+            .unwrap()
+            .metrics_base_urls = [
+            ("grpc://prefill:50051".into(), "http://prefill:8000".into()),
+            ("grpc://decode:50051".into(), "http://decode:8000".into()),
+        ]
+        .into();
         ConfigValidator::validate(&config).unwrap();
         config
             .program_scheduling

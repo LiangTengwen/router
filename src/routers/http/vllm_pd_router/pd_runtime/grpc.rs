@@ -111,7 +111,7 @@ impl PdRuntime {
         let dispatch = completion.dispatch();
         let target = dispatch.target_id.as_str();
         let unavailable = |reason| Ok(program_unavailable(&completion, reason));
-        let eligibility = super::program_decode::ProgramEligibility::new(self, &request, true);
+        let eligibility = super::program_decode::ProgramEligibility::new(self, &request);
         let Some(decode) = self
             .program_decode_worker(target)
             .filter(|worker| eligibility.allows_decode(worker.as_ref()))
@@ -135,7 +135,7 @@ impl PdRuntime {
                     self.plan_program_prefill(
                         &candidates,
                         (&request, path, headers),
-                        Some(&prompts),
+                        &prompts,
                         runtime,
                         dispatch.program(),
                     ),
@@ -214,7 +214,7 @@ impl PdRuntime {
                             prefill.clone(),
                             current_decode,
                             false,
-                            plan.trace.take(),
+                            None,
                             plan.reservation.take(),
                             plan.work,
                             |_, missing| {

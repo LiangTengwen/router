@@ -1,11 +1,8 @@
 //! First-turn D placement and independent per-turn P pricing.
 //! One unknown cost or backlog makes the whole KV pool compare requests.
-use super::{select_prefill, with_sampled_load, PdEndpoint, PdReadLoad, Stage, StageLoad};
+use super::{select_prefill, PdEndpoint, PdReadLoad, Stage, StageLoad};
 use crate::core::Worker;
-use crate::policies::{
-    cache_aware_policy, kv_aware_policy, LoadBalancingPolicy, PreparedCacheSelection,
-    RequestHeaders, ValidatedWorkPrices,
-};
+use crate::policies::{kv_aware_policy, LoadBalancingPolicy, RequestHeaders, ValidatedWorkPrices};
 use crate::program_scheduling::ProgramBindingCandidate;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -61,8 +58,7 @@ pub(crate) struct ProgramPrefillInput<'a> {
     pub key: Option<(&'a str, &'a str)>,
     pub request_text: Option<&'a str>,
     pub headers: Option<&'a RequestHeaders>,
-    pub cache: Option<&'a PreparedCacheSelection>,
-    pub prompt_lengths: &'a [Option<u64>],
+    pub prompt_tokens: u64,
     pub recompute_weight: u32,
 }
 
@@ -73,7 +69,7 @@ impl ProgramPrefillInput<'_> {
         loads: &impl PdReadLoad,
         prices: Option<&ValidatedWorkPrices<'_>>,
     ) -> Option<ProgramPick> {
-        if self.workers.is_empty() || self.workers.len() != self.prompt_lengths.len() {
+        if self.workers.is_empty() {
             return None;
         }
         let samples: Vec<_> = self
@@ -118,29 +114,18 @@ impl ProgramPrefillInput<'_> {
             return Some(ProgramPick {
                 index,
                 missing_tokens: work[index],
-                context_tokens: self.prompt_lengths[index],
+                context_tokens: Some(self.prompt_tokens),
             });
         }
-        let index = if let (Some(cache), Some(prepared)) = (cache_aware_policy(policy), self.cache)
-        {
-            let projected: Vec<_> = self
-                .workers
-                .iter()
-                .zip(&requests)
-                .map(|(worker, &load)| with_sampled_load(worker.clone(), load, false))
-                .collect();
-            cache.select_prepared(&projected, Some(prepared), "prefill", false)?
-        } else {
-            select_prefill(
-                policy,
-                self.workers,
-                &requests,
-                self.request_text,
-                self.headers,
-            )?
-            .0
-        };
-        let context_tokens = *self.prompt_lengths.get(index)?;
+        let index = select_prefill(
+            policy,
+            self.workers,
+            &requests,
+            self.request_text,
+            self.headers,
+        )?
+        .0;
+        let context_tokens = Some(self.prompt_tokens);
         Some(ProgramPick {
             index,
             missing_tokens: context_tokens,

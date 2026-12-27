@@ -101,6 +101,9 @@ impl Drop for Permit {
 
 /// A bare endpoint and its explicit rank zero share live permits across re-registration.
 pub(super) fn gate_key(target: &str) -> String {
+    if !crate::backend::is_grpc_url(target) {
+        return target.to_owned();
+    }
     let (base, rank) = super::dp_utils::extract_dp_rank(target).unwrap_or((target, 0));
     let base = crate::core::worker_registry::pd_base_url(base);
     if rank == 0 {
@@ -203,10 +206,10 @@ mod tests {
     async fn replacing_a_bare_endpoint_keeps_its_live_rank_zero_permit() {
         let gates = RequestGates::new(1, 0);
         let acquire = |target| gates.acquire(target, cost(1, 1), WAIT);
-        let held = acquire("http://decode:80/").await.unwrap();
-        let mut replacement = Box::pin(acquire("http://decode@0"));
+        let held = acquire("grpc://decode:50051").await.unwrap();
+        let mut replacement = Box::pin(acquire("grpc://decode:50051@0"));
         assert!(poll!(&mut replacement).is_pending());
-        let _other_rank = acquire("http://decode@1").await.unwrap();
+        let _other_rank = acquire("grpc://decode:50051@1").await.unwrap();
         drop(held);
         replacement.await.unwrap();
     }

@@ -214,7 +214,9 @@ mod tests {
             context_tokens: Some(32),
         };
         let attempt = manager
-            .admit_program(p, worker("http://d"), false, None, None, work)
+            .admit_program_if(p, worker("http://d"), false, None, None, work, |_, _| {
+                Some(())
+            })
             .unwrap();
         assert_eq!(sample().tokens, Some(11));
         attempt.apply_prefill_progress(4);
@@ -242,7 +244,7 @@ mod tests {
         assert_eq!(p.load(), 0);
         assert_eq!(sample(), (2, Some(20)));
         let attempt = manager
-            .admit_program(
+            .admit_program_if(
                 p.clone(),
                 d.clone(),
                 false,
@@ -252,6 +254,7 @@ mod tests {
                     context_tokens: Some(32),
                     missing_tokens: Some(7),
                 },
+                |_, _| Some(()),
             )
             .unwrap();
         assert_eq!(sample(), (2, Some(4 + 7)));
@@ -282,13 +285,14 @@ mod tests {
         assert_eq!(manager.prefill_loads(std::slice::from_ref(&new)), [0]);
         let current = reserve(&manager, &new, &registry, Some(12));
         assert!(manager
-            .admit_program(
+            .admit_program_if(
                 old,
                 worker("http://d"),
                 false,
                 None,
                 Some(stale),
-                Default::default()
+                Default::default(),
+                |_, _| Some(())
             )
             .is_none());
         assert!(manager.snapshot().is_empty());

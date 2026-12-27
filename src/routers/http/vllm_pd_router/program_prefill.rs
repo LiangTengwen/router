@@ -1,6 +1,6 @@
 //! Prepare Program P selection once. Scoring and the optional reservation are
 //! synchronous; no rendering, registry discovery or permit waits under lock.
-use super::{cache_aware_prefill_tokens, pd_program_adapter, PdRuntime, ProgramPrefillCandidate};
+use super::{pd_program_adapter, PdRuntime, ProgramPrefillCandidate};
 use crate::core::Worker;
 use crate::policies::{kv_aware_ops, pd};
 use crate::program_core::ProgramRef;
@@ -14,7 +14,6 @@ pub(super) struct ProgramPrefillPlan {
     pub worker: Arc<dyn Worker>,
     pub work: ProgramWork,
     pub reservation: Option<QueuedPrefill>,
-    pub trace: Option<crate::kv_decision::KvDecisionTrace>,
 }
 
 impl PdRuntime {
@@ -22,7 +21,7 @@ impl PdRuntime {
         &self,
         candidates: &[ProgramPrefillCandidate],
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
-        prompts: Option<&Arc<[Vec<u32>]>>,
+        prompts: &Arc<[Vec<u32>]>,
         runtime: &pd_program_adapter::PdProgramExecution,
         program: &ProgramRef,
     ) -> Option<ProgramPrefillPlan> {
@@ -34,103 +33,49 @@ impl PdRuntime {
             .map(|(_, worker)| worker.clone())
             .collect();
         let policy = self.policy_registry.get_prefill_policy();
-        let count = |batch: &Arc<[Vec<u32>]>| batch.iter().map(|ids| ids.len() as u64).sum();
-        let direct = prompts.map(count).or_else(|| {
-            pd_program_adapter::explicit_completion_tokens(request, path).map(|n| n as u64)
-        });
-        let kv_aware = kv_aware_ops(policy.as_ref()).is_some();
-        let needs_pricing = runtime.reserve_prefill_work
-            || prompts.is_some()
-            || runtime.needs_decode_priority_cost
-            || (runtime.prefill_recompute_weight != 1 && kv_aware);
-        let (pick, reservation, trace) = if self.use_discovery || !needs_pricing {
-            // Legacy HTTP: sample once, then run the policy outside the lock.
-            let (index, trace) =
-                self.select_program_prefill_index(&workers, request, path, headers)?;
-            (
-                pd::ProgramPick {
-                    index,
-                    missing_tokens: direct,
-                    context_tokens: direct,
-                },
-                None,
-                trace,
-            )
-        } else {
-            let (inputs, prices) =
-                if let Some(state) = self.pd_router.kv_state.as_ref().filter(|_| kv_aware) {
-                    let (inputs, prices, _) = state
-                        .prepare_stages(
-                            &workers,
-                            &policy,
-                            &[],
-                            &policy,
-                            request,
-                            path,
-                            headers,
-                            prompts,
-                            true,
-                        )
-                        .await;
-                    (Some(inputs), prices)
-                } else if prompts.is_some() && policy.name() == "cache_aware" {
-                    (
-                        self.pd_router
-                            .prepare_prefill_inputs(&workers, request, path, headers, prompts)
-                            .await,
-                        None,
+        let prices = match &self.pd_router.kv_state {
+            Some(state) if kv_aware_ops(policy.as_ref()).is_some() => {
+                let (_, prices, _) = state
+                    .prepare_stages(
+                        &workers,
+                        &policy,
+                        &[],
+                        &policy,
+                        request,
+                        path,
+                        headers,
+                        Some(prompts),
+                        true,
                     )
-                } else {
-                    (None, None)
-                };
-            let cache = inputs.as_ref().and_then(|inputs| {
-                policy.prepare_cache_selection(
-                    &workers,
-                    &cache_aware_prefill_tokens(Some(inputs)),
-                    request.get("model").and_then(Value::as_str),
-                    None,
-                    request
-                        .get("cache_salt")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty()),
-                )
-            });
-            let lengths: Vec<_> = workers
-                .iter()
-                .map(|worker| {
-                    inputs
-                        .as_ref()
-                        .and_then(|prepared| prepared.get(worker.base_url()))
-                        .and_then(|input| input.prompts.as_ref())
-                        .map(count)
-                        .or(direct)
-                })
-                .collect();
-            let (text, policy_headers) =
-                Self::program_policy_inputs(policy.as_ref(), request, path, headers);
-            let input = pd::ProgramPrefillInput {
-                workers: &workers,
-                key: (runtime.reserve_prefill_work && runtime.warm_remote.is_none())
-                    .then_some((program.model_pool(), program.program_id())),
-                request_text: text.as_deref(),
-                headers: policy_headers.as_ref(),
-                cache: cache.as_ref(),
-                prompt_lengths: &lengths,
-                recompute_weight: runtime.prefill_recompute_weight,
-            };
-            let mut validated = None;
-            let select = |loads: &Loads| {
-                validated = prices.as_ref().map(|prices| prices.validate(&workers));
-                input.select(policy.as_ref(), loads, validated.as_ref())
-            };
-            let ledger = &self.pd_router.pd_load;
-            if runtime.reserve_prefill_work {
-                let (pick, lease) =
-                    ledger.reserve_prefill(&workers, &self.pd_router.worker_registry, select)?;
-                (pick, Some(lease), None)
-            } else {
-                (ledger.read_loads(select)?, None, None)
+                    .await;
+                prices
             }
+            _ => None,
+        };
+        let (text, policy_headers) =
+            Self::program_policy_inputs(policy.as_ref(), request, path, headers);
+        let input = pd::ProgramPrefillInput {
+            workers: &workers,
+            key: runtime
+                .reserve_prefill_work
+                .then_some((program.model_pool(), program.program_id())),
+            request_text: text.as_deref(),
+            headers: policy_headers.as_ref(),
+            prompt_tokens: prompts.iter().map(|ids| ids.len() as u64).sum(),
+            recompute_weight: runtime.prefill_recompute_weight,
+        };
+        let mut validated = None;
+        let select = |loads: &Loads| {
+            validated = prices.as_ref().map(|prices| prices.validate(&workers));
+            input.select(policy.as_ref(), loads, validated.as_ref())
+        };
+        let ledger = &self.pd_router.pd_load;
+        let (pick, reservation) = if runtime.reserve_prefill_work {
+            let (pick, lease) =
+                ledger.reserve_prefill(&workers, &self.pd_router.worker_registry, select)?;
+            (pick, Some(lease))
+        } else {
+            (ledger.read_loads(select)?, None)
         };
         let (id, worker) = candidates.get(pick.index)?;
         Some(ProgramPrefillPlan {
@@ -141,7 +86,6 @@ impl PdRuntime {
                 context_tokens: pick.context_tokens,
             },
             reservation,
-            trace,
         })
     }
 }

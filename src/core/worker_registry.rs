@@ -31,9 +31,7 @@ pub(crate) fn pd_base_url(base: &str) -> String {
 
 /// Aggregate and explicit DP registrations cannot independently claim
 /// the same endpoint. Distinct pinned ranks are independent.
-pub(crate) fn overlapping_ranks<'a>(
-    ranks: impl Iterator<Item = (&'a str, Option<usize>)>,
-) -> HashSet<String> {
+fn overlapping_ranks<'a>(ranks: impl Iterator<Item = (&'a str, Option<usize>)>) -> HashSet<String> {
     let mut seen = HashMap::<_, HashSet<_>>::new();
     let mut conflicts = HashSet::new();
     for (url, rank) in ranks {
@@ -179,24 +177,26 @@ impl WorkerRegistry {
     pub(crate) fn register_pd_batch(
         &self,
         workers: &[Arc<dyn Worker>],
-        check_rank_overlap: bool,
+        program_scheduling: bool,
     ) -> Result<(), String> {
         let mut slots = self.mutation_lock.lock();
-        if check_rank_overlap && !workers.is_empty() {
+        if program_scheduling && !workers.is_empty() {
             let current = self.get_all();
             let pool = current
                 .iter()
                 .chain(workers)
                 .filter(|w| w.worker_type() != WorkerType::Regular);
-            crate::backend::classify_worker_urls(
+            let transport = crate::backend::classify_worker_urls(
                 &pool.clone().map(|w| w.url().to_owned()).collect::<Vec<_>>(),
             )?;
-            let conflicts = overlapping_ranks(pool.map(|w| (w.base_url(), w.dp_rank())));
-            if let Some(worker) = workers
-                .iter()
-                .find(|w| conflicts.contains(&pd_base_url(w.base_url())))
-            {
-                return Err(format!("Duplicate Program worker rank at {}", worker.url()));
+            if matches!(transport, Some(crate::backend::WorkerPoolKind::Grpc)) {
+                let conflicts = overlapping_ranks(pool.map(|w| (w.base_url(), w.dp_rank())));
+                if let Some(worker) = workers
+                    .iter()
+                    .find(|w| conflicts.contains(&pd_base_url(w.base_url())))
+                {
+                    return Err(format!("Duplicate Program worker rank at {}", worker.url()));
+                }
             }
         }
         for worker in workers {

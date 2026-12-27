@@ -136,7 +136,6 @@ fn build_dp_workers(
 }
 
 async fn program_worker_labels(
-    client: &Client,
     url: &str,
     api_key: Option<&str>,
     role: &WorkerType,
@@ -152,13 +151,7 @@ async fn program_worker_labels(
         program.validate_pd_metrics_url(url, matches!(role, WorkerType::Prefill { .. }))?;
         return Ok(labels);
     }
-    if !program.capacity_first_binding && !program.uses_pd_placement() {
-        return Ok(HashMap::new());
-    }
-    // Only the new static placement path may render a prompt on multiple
-    // candidates. Reuse the existing model lookup to filter them first.
-    let (base, rank) = dp_utils::parse_worker_url(url);
-    Ok(crate::kv_index::discovery::served_model_labels(client, &base, api_key, rank, None).await)
+    Ok(HashMap::new())
 }
 
 impl PdRouterBase {
@@ -585,7 +578,6 @@ impl PdRouterBase {
             .await?;
 
         let labels = program_worker_labels(
-            &self.client,
             &url,
             self.probe_key(&url),
             &worker_type,
@@ -923,7 +915,6 @@ impl PdRouterBase {
                 let key = worker_auth.key_for(url);
                 async move {
                     let labels = program_worker_labels(
-                        &ctx.client,
                         url,
                         key.as_deref(),
                         &worker_type,
@@ -4269,8 +4260,7 @@ mod admission_tests {
             key: Some(("model", "program")),
             request_text: None,
             headers: None,
-            cache: None,
-            prompt_lengths: &[Some(33), Some(33)],
+            prompt_tokens: 33,
             recompute_weight: 8,
         };
         let mut loads = Loads::new();
