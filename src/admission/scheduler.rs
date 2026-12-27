@@ -1255,14 +1255,18 @@ mod tests {
         .unwrap();
         let dispatch = scheduler
             .acquire(
-                identity,
+                identity.clone(),
                 crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&old_target),
                 None,
             )
             .await
             .unwrap();
+        let queued = scheduler
+            .register(identity, 100.into(), None, None)
+            .unwrap();
         scheduler.sync_targets("model", std::slice::from_ref(&new_target));
+        queued.wait_for_change().await.unwrap();
         let state = scheduler.test_ledger().state.lock();
         assert_eq!(state.runtime.placement(dispatch.program()), None);
         assert_eq!(

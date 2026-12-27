@@ -427,21 +427,17 @@ impl WaitingTurn<'_> {
                 self.deadline
             }
         };
-        let timed_out = tokio::time::timeout_at(wake_at.into(), handle.notified())
+        if tokio::time::timeout_at(wake_at.into(), handle.notified())
             .await
-            .is_err();
-        self.check_deadline()?;
-        // A topology change can notify a rebound legacy head before it has a
-        // seat. Recheck admission now instead of sleeping until force-resume.
-        if timed_out || !ledger.capacity_first() {
+            .is_err()
+        {
+            self.check_deadline()?;
             let mut state = ledger.state.lock();
-            if state.runtime.is_front(handle)
-                && (timed_out || state.runtime.placement(handle.program()).is_none())
-            {
+            if state.runtime.is_front(handle) {
                 ledger.run_request_arrival_decisions(&mut state, Instant::now());
             }
         }
-        Ok(())
+        self.check_deadline()
     }
 }
 
@@ -681,10 +677,16 @@ impl Admission {
         queue: Option<&'a VecDeque<ProgramRef>>,
         now: Instant,
     ) -> impl Iterator<Item = &'a ProgramRef> {
-        queue.into_iter().flatten().filter(move |program| {
-            self.head_within_timeout(state, program, now)
-                && state.runtime.state(program)
-                    == Some((ProgramState::Paused, ProgramStatus::Reasoning))
+        Self::paused_reasoning_waiters(state, queue)
+            .filter(move |program| self.head_within_timeout(state, program, now))
+    }
+
+    fn paused_reasoning_waiters<'a>(
+        state: &'a ProgramSchedulerState,
+        queue: Option<&'a VecDeque<ProgramRef>>,
+    ) -> impl Iterator<Item = &'a ProgramRef> {
+        queue.into_iter().flatten().filter(|program| {
+            state.runtime.state(program) == Some((ProgramState::Paused, ProgramStatus::Reasoning))
         })
     }
 
@@ -695,7 +697,35 @@ impl Admission {
         queue: Option<&'a VecDeque<ProgramRef>>,
         now: Instant,
     ) -> Vec<&'a ProgramRef> {
-        let mut queued: Vec<_> = self.reasoning_waiters(state, queue, now).collect();
+        self.sort_waiters(state, self.reasoning_waiters(state, queue, now), now)
+    }
+
+    pub(super) fn ordered_fairness_waiters<'a>(
+        &'a self,
+        state: &'a ProgramSchedulerState,
+        queue: Option<&'a VecDeque<ProgramRef>>,
+        now: Instant,
+    ) -> Vec<&'a ProgramRef> {
+        if self.capacity_first() {
+            return self.ordered_waiters(state, queue, now);
+        }
+        // Legacy estimates and segment yielding include an expired head
+        // until its retained request leaves the queue.
+        self.sort_waiters(
+            state,
+            Self::paused_reasoning_waiters(state, queue)
+                .filter(|program| state.runtime.front_arrived_at(program).is_some()),
+            now,
+        )
+    }
+
+    fn sort_waiters<'a>(
+        &self,
+        state: &ProgramSchedulerState,
+        waiters: impl Iterator<Item = &'a ProgramRef>,
+        now: Instant,
+    ) -> Vec<&'a ProgramRef> {
+        let mut queued: Vec<_> = waiters.collect();
         queued.sort_by(|left, right| self.local_resume_cmp(state, left, right, now));
         queued
     }

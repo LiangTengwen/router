@@ -142,7 +142,7 @@ impl Admission {
         let fallback_rounds =
             target_rounds.values().sum::<f64>() / target_rounds.len().max(1) as f64;
         let pool_remaining = self
-            .ordered_waiters(state, state.global_queues.get(candidate.model_pool()), now)
+            .ordered_fairness_waiters(state, state.global_queues.get(candidate.model_pool()), now)
             .into_iter()
             .take_while(|&program| program != candidate)
             .filter_map(|program| state.decisions.get(program))
@@ -198,10 +198,10 @@ impl Admission {
             })
             .sum::<f64>();
         let pool_remaining = self
-            .ordered_waiters(state, state.rank_queues.get(target_id), now)
+            .ordered_fairness_waiters(state, state.rank_queues.get(target_id), now)
             .into_iter()
-            .take_while(|&program| program != candidate)
             .filter(|&program| state.decisions[program].last_target.as_deref() == Some(target_id))
+            .take_while(|&program| program != candidate)
             .count() as f64
             * target_rounds.max(1.0);
         let maximum = self.config.force_resume_timeout.as_secs_f64();
@@ -246,7 +246,7 @@ impl Admission {
         };
         // A paused head can retain its Decode binding while Prefill is unavailable.
         let waiter_required = self
-            .ordered_waiters(state, queue, now)
+            .ordered_fairness_waiters(state, queue, now)
             .into_iter()
             .find_map(|waiter| {
                 let d = state.decisions.get(waiter)?;
@@ -314,6 +314,7 @@ mod tests {
                 ..Default::default()
             };
             config.progress_ttl.token_capacity = Some(1);
+            config.progress_ttl.stats_window_size = 2;
             let scheduler = ProgramScheduler::new(config);
             scheduler.sync_targets(
                 "model",
@@ -345,11 +346,58 @@ mod tests {
                 .front_arrived_at(head.handle().program());
             assert!(before.is_some());
             drop(head);
-            let state = ledger.state.lock();
+            let mut state = ledger.state.lock();
             let decision = &state.decisions[next.handle().program()];
             assert_eq!(decision.queued_at, arrival);
             assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(1)));
             assert_eq!(decision.force_resume_deadline, before);
+
+            let expired = next.handle().program();
+            let now =
+                state.runtime.front_arrived_at(expired).unwrap() + ledger.config.queue_timeout;
+            let later = ProgramIdentity::from_request(
+                None,
+                Some(&json!({"vllm_xargs":{"agentic_context":{"program_id":"later"}}})),
+                Some("model"),
+            )
+            .unwrap()
+            .unwrap();
+            let live = state.runtime.retain_request(&later, 100, None, now);
+            scheduler.ensure_decision_state(
+                &mut state,
+                &later,
+                live.program().clone(),
+                100,
+                now,
+                Some("rank-0"),
+            );
+            ledger.enqueue(&mut state, live.program(), Some("rank-0"));
+            let factors = state.rank_factors.get_mut("rank-0").unwrap();
+            for seconds in [2, 1] {
+                factors.push_request(
+                    crate::admission::RequestSample {
+                        prompt_tokens: 100,
+                        completion_tokens: 10,
+                        cached_prompt_tokens: 0,
+                        context_growth_tokens: None,
+                        e2e_seconds: 1.0,
+                        decode_seconds: None,
+                        queue_seconds: 0.0,
+                        rounds_since_ttl_pause: 1,
+                        finished_at: now - Duration::from_secs(seconds),
+                    },
+                    2,
+                );
+            }
+            let estimate = if global_queue {
+                ledger.global_force_resume_timeout(&state, live.program(), now)
+            } else {
+                ledger.force_resume_timeout(&state, "rank-0", live.program(), now)
+            };
+            assert_eq!(estimate.pool_remaining_rounds, 2.0);
+            assert!(ledger
+                .rank_admission_plan(&state, expired, "rank-0", now)
+                .is_none());
         }
     }
 }
