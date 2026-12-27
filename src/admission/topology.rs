@@ -71,7 +71,7 @@ impl AdmissionTransaction<'_> {
                 .ledger
                 .pause_idle(state, program, ProgramPauseReason::CapacityRepair, now)
             {
-                self.ledger.queue_head(state, program);
+                self.ledger.queue_head(state, program, now);
                 self.ledger.reschedule_waiters(state, now);
             }
             return;
@@ -262,10 +262,12 @@ impl AdmissionTransaction<'_> {
         if placement_invalidated || item.target_disappeared {
             if let Some(decision) = state.decisions.get_mut(program) {
                 // Invalidated attempts will never settle their output budget.
-                decision.output_token_reservation = state
-                    .runtime
-                    .front_request_hints(program)
-                    .and_then(|hints| hints.expected_output_tokens);
+                if self.ledger.capacity_first() {
+                    decision.output_token_reservation = state
+                        .runtime
+                        .front_request_hints(program)
+                        .and_then(|hints| hints.expected_output_tokens);
+                }
                 let now = Instant::now();
                 decision.paused_at = Some(now);
                 decision.pause_when_idle = false;
@@ -287,7 +289,11 @@ impl AdmissionTransaction<'_> {
             decision.last_target = replacement.clone();
         }
         if item.waiting_requests > 0 {
-            self.ledger.queue_head(state, &program);
+            if self.ledger.capacity_first() {
+                self.ledger.queue_head(state, &program, Instant::now());
+            } else {
+                self.ledger.enqueue(state, &program, replacement.as_deref());
+            }
             state.runtime.notify_front(&program);
         }
     }

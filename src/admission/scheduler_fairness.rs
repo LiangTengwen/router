@@ -27,52 +27,61 @@ impl ForceResumeEstimate {
 }
 
 impl Admission {
-    /// Register a new FIFO head or refresh a promoted head after cancellation.
-    /// Only the head owns the queue age and the frozen work-ahead estimate.
-    pub(super) fn queue_head(&self, state: &mut ProgramSchedulerState, candidate: &ProgramRef) {
-        let Some(arrived_at) = state.runtime.front_arrived_at(candidate) else {
+    pub(super) fn enqueue(
+        &self,
+        state: &mut ProgramSchedulerState,
+        program: &ProgramRef,
+        target: Option<&str>,
+    ) {
+        let queue = if self.config.global_queue {
+            state
+                .global_queues
+                .entry(program.model_pool().to_owned())
+                .or_default()
+        } else if let Some(rank) = target {
+            state.rank_queues.entry(rank.to_owned()).or_default()
+        } else {
             return;
         };
+        if !queue.contains(program) {
+            queue.push_back(program.clone());
+        }
+    }
+
+    pub(super) fn queue_head(
+        &self,
+        state: &mut ProgramSchedulerState,
+        candidate: &ProgramRef,
+        now: Instant,
+    ) {
         let decision = state
             .decisions
             .get_mut(candidate)
             .expect("retained Program");
-        decision.queued_at = Some(arrived_at);
-        decision.force_resume_deadline = None;
-        let estimate = if let Some(target) = decision.last_target.clone() {
-            let queue = if self.config.global_queue {
-                state
-                    .global_queues
-                    .entry(candidate.model_pool().to_owned())
-                    .or_default()
-            } else {
-                state.rank_queues.entry(target.clone()).or_default()
+        let arrived_at = if self.capacity_first() {
+            let Some(at) = state.runtime.front_arrived_at(candidate) else {
+                return;
             };
-            if !queue.contains(candidate) {
-                queue.push_back(candidate.clone());
-            }
-            let now = Instant::now();
-            if self.config.global_queue {
-                self.global_force_resume_timeout(state, candidate, now)
-            } else {
-                self.force_resume_timeout(state, &target, candidate, now)
-            }
+            decision.queued_at = Some(at);
+            decision.force_resume_deadline = None;
+            at
         } else {
+            // Legacy arrivals refresh force-resume without moving the Program in FIFO.
+            decision.queued_at.get_or_insert(now);
+            now
+        };
+        let target = decision.last_target.clone();
+        self.enqueue(state, candidate, target.as_deref());
+        let Some(target) = target else {
             if self.capacity_first() {
                 state.capacity_waiters.insert(candidate.clone());
-                // First turns share the model queue with resumes, but have
-                // no home or resume deadline until placement commits.
-                if self.config.global_queue {
-                    let queue = state
-                        .global_queues
-                        .entry(candidate.model_pool().to_owned())
-                        .or_default();
-                    if !queue.contains(candidate) {
-                        queue.push_back(candidate.clone());
-                    }
-                }
             }
             return;
+        };
+        let estimate = if self.config.global_queue {
+            self.global_force_resume_timeout(state, candidate, now)
+        } else {
+            self.force_resume_timeout(state, &target, candidate, now)
         };
         let timeout = state
             .runtime
@@ -298,7 +307,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn bound_force_deadline_follows_the_head_and_falls_back_before_window_matures() {
+    fn legacy_queue_preserves_priority_on_head_cancel() {
         for global_queue in [false, true] {
             let mut config = ProgramSchedulerConfig {
                 global_queue,
@@ -325,20 +334,22 @@ mod tests {
                 scheduler.register(id, 100.into(), None, None).unwrap()
             };
             let ledger = scheduler.test_ledger();
-            let check = |program: &ProgramRef, timeout| {
-                let state = ledger.state.lock();
-                let arrival = state.runtime.front_arrived_at(program).unwrap();
-                assert_eq!(state.decisions[program].queued_at, Some(arrival));
-                assert_eq!(
-                    state.decisions[program].force_resume_deadline,
-                    Some(arrival + timeout)
-                );
-            };
             let head = register(json!({"program_id":"p", "deadline_seconds":1}));
             let next = register(json!({"program_id":"p"}));
-            check(head.handle().program(), Duration::from_secs(1));
+            let before =
+                ledger.state.lock().decisions[head.handle().program()].force_resume_deadline;
+            let arrival = ledger
+                .state
+                .lock()
+                .runtime
+                .front_arrived_at(head.handle().program());
+            assert!(before.is_some());
             drop(head);
-            check(next.handle().program(), ledger.config.force_resume_timeout);
+            let state = ledger.state.lock();
+            let decision = &state.decisions[next.handle().program()];
+            assert_eq!(decision.queued_at, arrival);
+            assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(1)));
+            assert_eq!(decision.force_resume_deadline, before);
         }
     }
 }

@@ -249,7 +249,6 @@ impl<'a> Arrival<'a> {
             let previous_tokens = state.decisions.get(&reference).map_or(0.0, |decision| {
                 decision.private_tokens(ledger.config.progress_ttl.decode_buffer_tokens)
             });
-            let assigns_home = home.is_some();
             ledger.ensure_decision_state(
                 state,
                 &identity,
@@ -362,9 +361,8 @@ impl<'a> Arrival<'a> {
                         ledger.wake_capacity_waiters(state);
                     }
                 }
-            } else if assigns_home || state.runtime.is_front(&handle) {
-                // A tail arrival can restore the home of a detached legacy head.
-                ledger.queue_head(state, &reference);
+            } else if !ledger.capacity_first() || state.runtime.is_front(&handle) {
+                ledger.queue_head(state, &reference, arrived_at);
             }
             if ledger.config.binding_only {
                 ledger.activate_binding_only(state, &reference);
@@ -639,8 +637,8 @@ impl Admission {
             {
                 self.release_program(&mut state, program, Instant::now());
             }
-        } else if was_front && after.placement.is_none() {
-            self.queue_head(&mut state, program);
+        } else if self.capacity_first() && was_front && after.placement.is_none() {
+            self.queue_head(&mut state, program, Instant::now());
         }
         self.reschedule_waiters(&mut state, Instant::now());
     }
@@ -1383,8 +1381,10 @@ impl AdmissionTransaction<'_> {
                     ledger.protect_successor(state, &target);
                     if ledger.pause_idle(state, program, ProgramPauseReason::CapacityRepair, now) {
                         state.decisions.get_mut(program)?.output_token_reservation = front;
-                        ledger.queue_head(state, program);
-                        ledger.reschedule_waiters(state, now);
+                        ledger.queue_head(state, program, now);
+                        if ledger.capacity_first() {
+                            ledger.reschedule_waiters(state, now);
+                        }
                     }
                 }
                 return None;

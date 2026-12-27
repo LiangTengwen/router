@@ -116,7 +116,7 @@ impl Admission {
             if !self.config.binding_only
                 && self.pause_idle(state, &program, ProgramPauseReason::CapacityRepair, now)
             {
-                self.queue_head(state, &program);
+                self.queue_head(state, &program, now);
             }
             let placement = state.runtime.placement(&program).map(str::to_string);
             if let Some(decision) = state.decisions.get_mut(&program) {

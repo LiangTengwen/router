@@ -323,7 +323,7 @@ Resume first selects expired force-resume deadlines, then larger request priorit
 
 With capacity-first admission, a new Program waits under its original queue timeout.
 Only bound resumes use force-resume deadlines and segment yield.
-Cancelling a queue head restores the next request's own arrival time and deadline.
+In capacity-first mode, cancelling a queue head restores the next request’s own arrival time and deadline. Legacy queues keep the Program’s position and force-resume deadline on cancellation.
 
 With capacity-first colocated admission, a returning turn keeps the larger
 of its prompt and the retained context. Overlapping turns also keep the
