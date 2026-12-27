@@ -302,6 +302,12 @@ async fn grpc_program_reuses_prepared_ids_and_settles_two_turns_on_the_bound_dec
         assert_eq!(p.request_id, d.request_id);
     }
     assert_ne!(p[0].request_id, p[1].request_id);
+
+    // An ordinary request on the same pool still uses native eligibility.
+    let native = completion(json!([3, 4, 5]), false);
+    drain_success(router.route_completion(None, &native, None).await).await;
+    assert_eq!(prefill.captured()[2].token_ids, [3, 4, 5]);
+    assert_eq!(decode.captured()[2].token_ids, [3, 4, 5]);
     metrics.abort();
 }
 
@@ -493,9 +499,11 @@ async fn grpc_program_validates_workers_and_labels_every_rank_on_add() {
             let d = registry
                 .get_by_url(&format!("{}@{rank}", decode.grpc_url))
                 .unwrap();
-            assert_eq!(p.model_id(), "primary");
+            assert_eq!(p.model_id(), "unknown");
+            assert_eq!(p.metadata().labels["pd_program_model_id"], "primary");
             assert_eq!(p.metadata().labels["served_model_aliases"], "alias");
-            assert_eq!(d.model_id(), "mock-model");
+            assert_eq!(d.model_id(), "unknown");
+            assert_eq!(d.metadata().labels["pd_program_model_id"], "mock-model");
         }
     };
     check_labels();

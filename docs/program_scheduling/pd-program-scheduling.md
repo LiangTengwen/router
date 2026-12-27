@@ -17,6 +17,7 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
 
 Static gRPC Program placement checks the model and aliases reported by both workers.
+The reported model is stored for Program placement. Native requests use the existing worker registry model.
 
 What this feature does **not** claim:
 

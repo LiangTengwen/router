@@ -1,8 +1,9 @@
 //! Bridge the scheduler's capacity-filtered targets to Decode pricing.
 //! Preparation can await worker evidence, so it runs outside admission.
 use super::*;
+use crate::backend::control::PD_PROGRAM_MODEL_LABEL;
 use crate::core::WorkerRegistry;
-use crate::kv_index::discovery::{worker_base_model_names, worker_serves_base_model};
+use crate::kv_index::discovery::worker_base_model_names;
 use crate::program_core::binding::ProgramTargetEligibility;
 use crate::program_core::binding::Recommendation;
 use crate::program_scheduling::{ProgramBindingCandidate, ScheduleError, SessionRankScorer};
@@ -15,6 +16,16 @@ pub(super) struct ProgramEligibility {
     registry: Arc<WorkerRegistry>,
     kv_state: Option<Arc<PdKvState>>,
     model: Option<String>,
+}
+
+fn program_model_names(worker: &dyn Worker) -> impl Iterator<Item = &str> {
+    worker
+        .metadata()
+        .labels
+        .get(PD_PROGRAM_MODEL_LABEL)
+        .map(String::as_str)
+        .into_iter()
+        .chain(worker_base_model_names(worker))
 }
 
 impl ProgramEligibility {
@@ -33,10 +44,12 @@ impl ProgramEligibility {
         if !worker.is_available() || !crate::backend::is_grpc_url(worker.url()) {
             return false;
         }
-        let mut names = worker_base_model_names(worker);
+        let mut names = program_model_names(worker);
         match self.model.as_deref() {
             Some(model) => names.any(|name| name == model),
-            None => decode.is_none_or(|d| names.any(|name| worker_serves_base_model(d, name))),
+            None => decode.is_none_or(|d| {
+                names.any(|name| program_model_names(d).any(|decode_name| decode_name == name))
+            }),
         }
     }
 

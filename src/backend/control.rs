@@ -23,6 +23,9 @@ use super::pb::{
 };
 use super::set_bearer_auth;
 
+/// A Control-reported identity used by static P/D Program placement.
+pub(crate) const PD_PROGRAM_MODEL_LABEL: &str = "pd_program_model_id";
+
 pub(crate) async fn control_channel<'a>(
     worker_url: &str,
     api_key: Option<&'a str>,
@@ -180,7 +183,7 @@ pub(crate) async fn validate_grpc_program_worker(
             "gRPC Program worker {url} has no usable model name"
         ));
     }
-    let mut labels = HashMap::from([("model_id".to_string(), primary)]);
+    let mut labels = HashMap::from([(PD_PROGRAM_MODEL_LABEL.to_owned(), primary)]);
     if !aliases.is_empty() {
         // The shared worker label stores aliases as a comma-separated list.
         // Never turn a single reported name into two eligible models.
