@@ -146,7 +146,7 @@ Use static NIXL pull workers with KV-aware Decode and a Decode worker build
 that advertises `nixl_pull_local_prefill` for its live KV layout. Decode must
 report its KV publishers through gRPC discovery. A manual Decode
 `pd_kv_event_sources` override is rejected when guarded local prefill is enabled.
-Prepared gRPC chat turns can include rendered tool calls and text results.
+Chat histories with tool or function calls use remote Prefill.
 After normal Program admission, the Router checks its P/D ledger for other
 pending or active requests on the selected D rank. Worker running and waiting
 counts can lag behind this ledger. The Router rechecks occupancy, the publisher,

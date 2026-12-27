@@ -2327,7 +2327,7 @@ async fn grpc_program_guarded_prefill_uses_ledger_despite_lagging_worker_load() 
 }
 
 #[tokio::test]
-async fn grpc_program_guarded_prefill_accepts_rendered_tool_history() {
+async fn grpc_program_uses_remote_prefill_for_tool_history() {
     let fixture = guarded_prefill(1, false, false, (0, 0)).await;
     let request: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "test-model",
@@ -2343,12 +2343,12 @@ async fn grpc_program_guarded_prefill_accepts_rendered_tool_history() {
     }))
     .unwrap();
     drain_success(fixture.router.route_chat(None, &request, None).await).await;
-    assert!(fixture.prefill.captured().is_empty());
+    assert_eq!(fixture.prefill.captured().len(), 1);
     let calls = fixture.decode.captured();
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
-        false
+        true
     );
 }
 

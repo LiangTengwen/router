@@ -106,7 +106,7 @@ impl PdPrefillBypassConfig {
     }
 }
 
-fn eligible_request(path: &str, request: &Value, prepared_program: bool) -> bool {
+fn eligible_request(path: &str, request: &Value) -> bool {
     fn supported(body: &Value) -> bool {
         let Some(fields) = body.as_object() else {
             return false;
@@ -124,25 +124,16 @@ fn eligible_request(path: &str, request: &Value, prepared_program: bool) -> bool
     if http_cache_read_fallback(request).is_some() || !supported(request) {
         return false;
     }
-    fn nonempty(items: &Value, valid: impl Fn(&Value) -> bool) -> bool {
+    fn nonempty(items: &Value, valid: fn(&Value) -> bool) -> bool {
         matches!(items.as_array(), Some(xs) if !xs.is_empty() && xs.iter().all(valid))
     }
     let prompt = &request["prompt"];
     match path {
         "/v1/chat/completions" => nonempty(&request["messages"], |m| {
             let content = &m["content"];
-            // Program gRPC already rendered the assistant's calls into the same
-            // token IDs used for prefix verification and Decode.
-            let calls = prepared_program
-                && m["role"] == "assistant"
-                && m["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| !calls.is_empty());
-            (m["tool_calls"].is_null() || calls)
+            m["tool_calls"].is_null()
                 && m["function_call"].is_null()
-                && ((calls && content.is_null())
-                    || content.is_string()
-                    || nonempty(content, |part| part["type"] == "text"))
+                && (content.is_string() || nonempty(content, |part| part["type"] == "text"))
         }),
         "/v1/completions" => prompt.is_string() || nonempty(prompt, Value::is_u64),
         _ => false,
@@ -279,7 +270,7 @@ impl PdRuntime {
         if !runtime.guarded_local_prefill
             || self.use_discovery
             || self.kv_connector != KvConnector::Nixl
-            || !eligible_request(path, request, true)
+            || !eligible_request(path, request)
             || self.get_nixl_push_identity(plan.worker.as_ref()).is_some()
         {
             return None;
@@ -464,7 +455,7 @@ impl PdRuntime {
         let feature = self.prefill_bypass.get()?;
         let state = self.pd_router.kv_state.as_deref()?;
         let pinned = self.prefill_pinned_to_provisional(prefill.as_ref(), None);
-        if pinned || !eligible_request(path, request, false) {
+        if pinned || !eligible_request(path, request) {
             return skip_bypass("ineligible");
         }
         let config = feature.config;
@@ -711,21 +702,6 @@ impl RouterMetrics {
 fn skip_bypass(reason: &'static str) -> Option<Response> {
     metrics::counter!(SKIPPED, "reason" => reason).increment(1);
     None
-}
-
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[test]
-fn only_prepared_programs_can_bypass_with_tool_calls() {
-    let path = "/v1/chat/completions";
-    let mut request = serde_json::json!({"messages":[
-        {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},
-        {"role":"tool","tool_call_id":"a","content":"result"}
-    ]});
-    assert!(eligible_request(path, &request, true));
-    assert!(!eligible_request(path, &request, false));
-    request["messages"][0]["content"] = serde_json::json!([{"type":"image_url"}]);
-    assert!(!eligible_request(path, &request, true));
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
