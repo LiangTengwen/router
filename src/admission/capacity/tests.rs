@@ -888,19 +888,6 @@ fn shorter_return_preserves_the_new_budget_across_a_partial_prefill_sample() {
     }
 }
 
-fn budget_scheduler(capacity_first_binding: bool, low: f64) -> ProgramScheduler {
-    let mut config = ProgramSchedulerConfig {
-        capacity_first_binding,
-        max_active_programs_per_target: 2,
-        ..Default::default()
-    };
-    config.progress_ttl.token_capacity = Some(1_000);
-    config.progress_ttl.low_watermark_ratio = low;
-    config.progress_ttl.high_watermark_ratio = 1.0;
-    config.progress_ttl.decode_buffer_tokens = 100;
-    ProgramScheduler::new(config)
-}
-
 fn observation(usage: f64, running: usize) -> crate::admission::BackendObservation {
     crate::admission::BackendObservation {
         target_id: "rank-0".into(),
@@ -914,108 +901,29 @@ fn observation(usage: f64, running: usize) -> crate::admission::BackendObservati
 }
 
 #[tokio::test]
-async fn legacy_output_shrink_cannot_spend_an_unmeasured_reservation() {
-    // A successor can take over at settlement, at claim or on cancellation.
-    for (queued, cancel, late_sample) in [
-        (false, false, false),
-        (true, false, true),
-        (false, true, false),
-    ] {
-        let scheduler = budget_scheduler(false, 1.0);
-        let ledger = scheduler.test_ledger();
-        let targets = [target(0)];
-        // Also exercise an explicit budget shrinking to the default during TTL.
-        let initial = owner_with_budget(cancel.then_some(500));
-        let first = scheduler
-            .acquire(initial, 100, &targets, None)
-            .await
-            .unwrap();
-        let mut epoch = Some(ledger.begin_observation(&targets));
-        let mut sample = || ledger.apply_observations(epoch.take().unwrap(), [observation(0.1, 1)]);
-        if !late_sample {
-            sample();
-        }
-        let register = || queue_named(ledger, "owner", Some(20));
-        let waiting = queued.then(register);
-        scheduler.complete(&first, true, false, Some(100), None);
-        let mut peer = Box::pin(scheduler.acquire(identity(Some(850)), 100, &targets, None));
-        assert!(futures::poll!(&mut peer).is_pending());
-        let cancelled = cancel.then(|| queue_named(ledger, "owner", None));
-        let turn = waiting.unwrap_or_else(register);
-        drop(cancelled);
-        let dispatch = claim(ledger, &turn).unwrap();
-        if late_sample {
-            sample();
-        }
-        // The successor needs 120. A 950-token peer must still wait.
-        assert!(futures::poll!(&mut peer).is_pending());
-        assert_eq!(
-            ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
-            120.0
-        );
-        scheduler.complete(&turn.finish(dispatch), true, true, Some(100), None);
-        let peer = peer.now_or_never().unwrap().unwrap();
-        scheduler.complete(&peer, true, true, Some(100), None);
-    }
-}
-
-#[tokio::test]
-async fn legacy_readmission_releases_only_the_shorter_heads_charge() {
-    for cancel in [false, true] {
-        let scheduler = budget_scheduler(false, 1.0);
-        let ledger = scheduler.test_ledger();
-        let targets = [target(0)];
-        scheduler.sync_targets("model", &targets);
-        ledger.apply_observations(ledger.begin_observation(&targets), [observation(0.0, 0)]);
-        let usage = || ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
-        let peer = scheduler
-            .acquire(identity(None), 200, &targets, None)
-            .await
-            .unwrap();
-        let first = scheduler
-            .acquire(owner(), 600, &targets, None)
-            .await
-            .unwrap();
-        scheduler.complete(&first, true, false, Some(600), None);
-        let next = queue_named(ledger, "owner", Some(200));
-        assert!(claim(ledger, &next).is_none());
-        assert_eq!(usage(), 600.0);
-        if cancel {
-            drop(next);
-        } else {
-            let dispatch = claim(ledger, &next).unwrap();
-            scheduler.complete(&next.finish(dispatch), true, true, Some(100), None);
-        }
-        assert_eq!(usage(), 300.0);
-        scheduler.complete(&peer, true, true, Some(200), None);
-        assert_eq!(usage(), 0.0);
-    }
-}
-
-#[tokio::test]
 async fn claim_releases_capacity_to_waiters_before_the_next_tick() {
-    for capacity_first_binding in [false, true] {
-        let scheduler = budget_scheduler(capacity_first_binding, 0.9);
-        let targets = [target(0)];
-        let first = scheduler
-            .acquire(owner(), 100, &targets, None)
-            .await
-            .unwrap();
-        scheduler.complete(&first, true, false, Some(100), None);
-        // A 750-token peer cannot share the retained 200 tokens under a 900-token cap.
-        let mut peer = Box::pin(scheduler.acquire(identity(Some(650)), 100, &targets, None));
-        assert!(futures::poll!(&mut peer).is_pending());
-        // Either pause a 950-token return or shrink its legacy reservation to 120.
-        let output = if capacity_first_binding { 850 } else { 20 };
-        let next = queue_named(scheduler.test_ledger(), "owner", Some(output));
-        let claimed = scheduler.claim_dispatch(next.handle());
-        assert_eq!(claimed.is_none(), capacity_first_binding);
-        let peer = peer.now_or_never().expect("peer notified").unwrap();
-        scheduler.complete(&peer, true, true, Some(100), None);
-        if let Some(dispatch) = claimed {
-            scheduler.complete(&next.finish(dispatch), true, true, Some(100), None);
-        }
-    }
+    let mut config = ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        max_active_programs_per_target: 2,
+        ..Default::default()
+    };
+    config.progress_ttl.token_capacity = Some(1_000);
+    config.progress_ttl.low_watermark_ratio = 0.9;
+    config.progress_ttl.high_watermark_ratio = 1.0;
+    config.progress_ttl.decode_buffer_tokens = 100;
+    let scheduler = ProgramScheduler::new(config);
+    let targets = [target(0)];
+    let first = scheduler
+        .acquire(owner(), 100, &targets, None)
+        .await
+        .unwrap();
+    scheduler.complete(&first, true, false, Some(100), None);
+    let mut peer = Box::pin(scheduler.acquire(identity(Some(650)), 100, &targets, None));
+    assert!(futures::poll!(&mut peer).is_pending());
+    let next = queue_named(scheduler.test_ledger(), "owner", Some(850));
+    assert!(scheduler.claim_dispatch(next.handle()).is_none());
+    let peer = peer.now_or_never().expect("peer notified").unwrap();
+    scheduler.complete(&peer, true, true, Some(100), None);
 }
 
 #[tokio::test]

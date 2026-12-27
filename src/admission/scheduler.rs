@@ -277,16 +277,6 @@ impl Admission {
                     if let Some(private_tokens) = private_tokens {
                         checkpoint.active_reasoning_private_tokens += private_tokens;
                     }
-                    if let Some(d) = decision {
-                        let live = d.context.tokens().max(d.shared_prefix_tokens);
-                        if d.queued_prompt_tokens > live {
-                            checkpoint.queued_prompts.push((
-                                program.reference.clone(),
-                                live,
-                                d.queued_prompt_tokens,
-                            ));
-                        }
-                    }
                 }
                 ProgramStatus::Acting => {
                     if let Some(private_tokens) = private_tokens {
@@ -343,24 +333,8 @@ impl Admission {
             let estimated_reasoning_tokens = native_used_tokens.map(|native_used| {
                 let running = raw.running_requests.unwrap_or(0);
                 if running > 0 {
-                    // A queued prompt is absent from native KV. Preserve its
-                    // charge across I/O until the same Program claims it. A
-                    // cancellation then reverses only this reservation, never
-                    // the measured load or another Program's concurrent growth.
-                    let queued = checkpoint
-                        .queued_prompts
-                        .iter()
-                        .map(|(program, base, prompt)| {
-                            let live = state
-                                .decisions
-                                .get(program)
-                                .map_or(*base, |d| d.context.tokens().max(*base));
-                            prompt.saturating_sub(live) as f64
-                        })
-                        .sum::<f64>();
                     native_used * checkpoint.active_reasoning_programs.max(running) as f64
                         / running as f64
-                        + queued
                 } else if checkpoint.active_reasoning_programs > 0 {
                     checkpoint.active_reasoning_private_tokens
                 } else {
@@ -392,8 +366,9 @@ impl Admission {
             observation.estimated_active_program_tokens = estimated_active_program_tokens;
             observation.reserved_at_sample = checkpoint.active_reasoning_private_tokens
                 + checkpoint.active_acting_private_tokens;
-            if checkpoint.protect_reservations
-                || checkpoint.reservation_revision != observation.reservation_revision
+            if self.capacity_first()
+                && (checkpoint.protect_reservations
+                    || checkpoint.reservation_revision != observation.reservation_revision)
             {
                 observation.protect_reservations();
             }
@@ -568,12 +543,11 @@ impl Admission {
         let request_scoped = self.config.pd_mode || self.capacity_first();
         let runtime = state.runtime.view(&reference);
         // Keep the paid budget until the returning head passes its growth check.
-        let preserve_budget = !self.config.binding_only
+        let preserve_budget = request_scoped
             && runtime.is_some_and(|p| {
                 p.waiting_requests > 1
                     || p.in_flight_requests > 0
-                    || (p.state == ProgramState::Active
-                        && (!self.config.pd_mode || self.capacity_first()))
+                    || (self.capacity_first() && p.state == ProgramState::Active)
             });
         if let Some(target) = home_target.as_deref() {
             state.bindings.commit(identity, target);
@@ -959,8 +933,6 @@ struct ObservationCheckpoint {
     protect_reservations: bool,
     active_reasoning_private_tokens: f64,
     active_acting_private_tokens: f64,
-    /// Program, live prompt floor and shared queue reservation at scrape start.
-    queued_prompts: Vec<(ProgramRef, usize, usize)>,
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

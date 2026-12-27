@@ -31,7 +31,6 @@ pub(super) struct CapacityDemand {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RankAdmissionPlan {
-    context_tokens: usize,
     pub(crate) used_tokens: f64,
     pub(crate) required_tokens: f64,
     pub(crate) reserve_tokens: f64,
@@ -525,7 +524,6 @@ impl Admission {
             program,
             &target_id,
             RankAdmissionPlan {
-                context_tokens: 0,
                 used_tokens: 0.0,
                 required_tokens: 0.0,
                 reserve_tokens: 0.0,
@@ -537,7 +535,7 @@ impl Admission {
         );
     }
 
-    /// Capacity-first and colocated successors claim extra output at dispatch.
+    /// Capacity-first successors claim extra output at dispatch.
     pub(super) fn successor_output_reservation(
         &self,
         state: &mut ProgramSchedulerState,
@@ -547,17 +545,15 @@ impl Admission {
             .runtime
             .front_request_hints(program)?
             .expected_output_tokens;
-        if self.config.pd_mode && !self.capacity_first() {
-            return next;
+        if !self.capacity_first() {
+            return self.config.pd_mode.then_some(next).flatten();
         }
         let Some(target) = state.runtime.placement(program) else {
             return next;
         };
         // A queued return starts from the same decode buffer as a later
         // arrival. The predecessor's output hint expires on completion.
-        let next = if self.capacity_first()
-            && !state.runtime.view(program)?.placement_start_request_pending
-        {
+        let next = if !state.runtime.view(program)?.placement_start_request_pending {
             None
         } else {
             let held = state.decisions.get(program)?.output_token_reservation;
@@ -589,7 +585,7 @@ impl Admission {
         if was_front && (!self.config.pd_mode || after.in_flight_requests == 0) {
             state.runtime.notify_front(program);
         }
-        if (self.config.pd_mode || (was_front && !self.config.binding_only))
+        if (self.config.pd_mode || (was_front && self.capacity_first()))
             && after.in_flight_requests == 0
         {
             let next = self.successor_output_reservation(&mut state, program);
@@ -600,18 +596,15 @@ impl Admission {
                 self.adopt_front_context(&mut state, program);
             }
         }
-        if !self.config.pd_mode && !self.config.binding_only && after.placement.is_some() {
-            let remaining = state.runtime.queued_context(program, true);
-            let first = state.runtime.queued_context(program, false);
-            let decision = state.decisions.get_mut(program).unwrap();
-            // Reclaim only unused queue room. Never shrink the context of a
-            // claimed turn, or give a successor more than the admission paid.
-            decision.queued_prompt_tokens = decision
-                .queued_prompt_tokens
-                .min(remaining.map_or(0, |c| c.tokens()));
-            if was_front && after.placement_start_request_pending {
-                if let Some(next) = first.filter(|c| c.tokens() < decision.context.tokens()) {
-                    decision.context = next;
+        if self.capacity_first()
+            && !self.config.pd_mode
+            && was_front
+            && after.placement_start_request_pending
+        {
+            if let Some(front) = state.runtime.front_context(program) {
+                let decision = state.decisions.get_mut(program).unwrap();
+                if front.tokens() < decision.context.tokens() {
+                    decision.context = front;
                 }
             }
         }
@@ -898,8 +891,6 @@ impl Admission {
         if !decision.target_is_eligible(target_id) {
             return None;
         }
-        let share_prompt =
-            override_demand.is_none() && !self.config.pd_mode && !self.capacity_first();
         let demand = override_demand
             .unwrap_or_else(|| self.capacity_demand(state, program, decision, None, now));
         let mut active = state
@@ -926,21 +917,7 @@ impl Admission {
                 - decision.private_tokens(self.decode_buffer_tokens()))
             .max(0.0);
         }
-        let plan =
-            |demand: &CapacityDemand| self.plan_for_rank(state, target_id, demand, &active, usage);
-        // Prefer sharing the largest queued prompt if it fits. Only the
-        // FIFO head can block admission or use its force-resume deadline.
-        if share_prompt {
-            let largest = state.runtime.queued_context(program, true)?.tokens();
-            if largest > demand.context_tokens {
-                let mut shared = self.capacity_demand(state, program, decision, Some(largest), now);
-                shared.forced = false;
-                if let Some(shared_plan) = plan(&shared) {
-                    return Some(shared_plan);
-                }
-            }
-        }
-        plan(&demand)
+        self.plan_for_rank(state, target_id, &demand, &active, usage)
     }
 
     pub(super) fn capacity_demand(
@@ -955,6 +932,11 @@ impl Admission {
             .runtime
             .front_request_hints(program)
             .and_then(|hints| hints.expected_output_tokens);
+        let expected_output_tokens = if self.capacity_first() {
+            expected_output_tokens
+        } else {
+            expected_output_tokens.or(decision.output_token_reservation)
+        };
         let context_tokens = context_override.unwrap_or_else(|| {
             state
                 .runtime
@@ -1025,7 +1007,6 @@ impl Admission {
                 return None;
             }
             return Some(RankAdmissionPlan {
-                context_tokens,
                 used_tokens,
                 required_tokens,
                 reserve_tokens: 0.0,
@@ -1055,7 +1036,6 @@ impl Admission {
         }
         if forced || (count_fits(active_count) && immediate_fits && reserve_fits) {
             return Some(RankAdmissionPlan {
-                context_tokens,
                 used_tokens,
                 required_tokens,
                 reserve_tokens,
@@ -1111,7 +1091,6 @@ impl Admission {
                 .cache_miss_impact_seconds(context_tokens.saturating_sub(shared_prefix_tokens)),
         });
         estimate.admits.then_some(RankAdmissionPlan {
-            context_tokens,
             used_tokens,
             required_tokens,
             reserve_tokens,
@@ -1126,15 +1105,15 @@ impl Admission {
         state: &mut ProgramSchedulerState,
         program: &ProgramRef,
     ) {
-        if let (Some(context), Some(decision)) = (
-            state.runtime.queued_context(program, false),
+        if self.capacity_first() {
+            return;
+        }
+        if let (Some(tokens), Some(decision)) = (
+            state.runtime.front_request_context(program),
             state.decisions.get_mut(program),
         ) {
-            if (self.config.pd_mode && !self.capacity_first())
-                || (self.config.binding_only && context.tokens() > decision.context.tokens())
-            {
-                decision.context = context;
-                decision.context_shrink_observations = 0;
+            if self.config.pd_mode || tokens > decision.context.tokens() {
+                decision.set_context_tokens(tokens);
             }
         }
     }
@@ -1153,20 +1132,15 @@ impl Admission {
         {
             return false;
         }
-        let context = state
-            .runtime
-            .queued_context(program, self.config.binding_only);
+        self.adopt_front_context(state, program);
         let decision = state.decisions.get_mut(program).unwrap();
-        if let Some(context) = context {
-            decision.queued_prompt_tokens = if plan.context_tokens > context.tokens() {
-                plan.context_tokens
-            } else {
-                0
-            };
-            decision.context = context;
-            decision.context_shrink_observations = 0;
+        if self.capacity_first() {
+            if let Some(context) = state.runtime.front_context(program) {
+                decision.context = context;
+                decision.context_shrink_observations = 0;
+            }
         }
-        if !self.config.binding_only {
+        if self.capacity_first() || self.config.pd_mode {
             decision.output_token_reservation = state
                 .runtime
                 .front_request_hints(program)
@@ -1186,8 +1160,12 @@ impl Admission {
         decision.force_resume_active_remaining_rounds = 0.0;
         decision.force_resume_pool_remaining_rounds = 0.0;
         decision.force_resume_request_throughput_per_second = 0.0;
-        // Settlement, pause and cancellation all release this same charge.
-        let tokens = decision.private_tokens(self.decode_buffer_tokens());
+        // Charge the front turn the plan checked, even when a legacy tail is larger.
+        let tokens = if plan.required_tokens > 0.0 {
+            plan.required_tokens
+        } else {
+            decision.private_tokens(self.decode_buffer_tokens())
+        };
         Self::adjust_usage(state, target_id, tokens);
         state.dequeue_bound(program);
         state.runtime.notify_front(program);
@@ -1332,7 +1310,7 @@ impl AdmissionTransaction<'_> {
         }
         let target = view.placement?;
         let mut freed_capacity = false;
-        if !config.binding_only {
+        if !config.binding_only && (ledger.capacity_first() || config.pd_mode) {
             let decision = decision?;
             let now = Instant::now();
             let capacity = config.progress_ttl.token_capacity;
@@ -1366,19 +1344,17 @@ impl AdmissionTransaction<'_> {
             };
             let mut context = state.runtime.front_request_context(program)?;
             if !config.pd_mode {
-                context = context
-                    .max(decision.context.tokens())
-                    .max(decision.queued_prompt_tokens);
+                context = context.max(decision.context.tokens());
             }
             let required_tokens = decision.private_tokens_from_context(context, buffer, output);
             let growth = required_tokens - decision.private_tokens(buffer);
             let shared_prefix_tokens = decision.shared_prefix_tokens;
             let mixed = ledger.capacity_first() && !config.pd_mode;
-            let handoff = live
-                || growth != 0.0
-                || decision.queued_prompt_tokens > 0
-                || (mixed && decision.completed_requests > 0);
-            let blocked = if ledger.capacity_first() && growth > 0.0 {
+            let handoff = live || growth != 0.0 || (mixed && decision.completed_requests > 0);
+            let blocked = if !ledger.capacity_first() {
+                ledger.target_usage(state, &target, now)
+                    > capacity? as f64 * config.progress_ttl.low_watermark_ratio
+            } else if growth > 0.0 {
                 let demand = CapacityDemand {
                     context_tokens: context,
                     required_tokens,
@@ -1389,7 +1365,7 @@ impl AdmissionTransaction<'_> {
                     .capacity_plan(state, program, &target, now, Some(demand))
                     .is_none()
             } else {
-                (config.pd_mode || growth > 0.0)
+                config.pd_mode
                     && capacity.is_some_and(|tokens| {
                         let used = ledger.target_usage(state, &target, now);
                         // A shorter serial turn releases logical tokens only.
@@ -1416,13 +1392,13 @@ impl AdmissionTransaction<'_> {
             if mixed {
                 state.capacity_waiters.remove(program);
             }
-            if handoff {
+            if ledger.capacity_first() && handoff {
                 ledger.protect_successor(state, &target);
             }
             state.decisions.get_mut(program)?.output_token_reservation = output;
             // Deferred repair changes the projected relief only. Until the
             // turn is idle its growth still counts against current capacity.
-            if growth != 0.0 {
+            if ledger.capacity_first() && growth != 0.0 {
                 Admission::adjust_usage(state, &target, growth);
                 freed_capacity = growth < 0.0;
             }
@@ -1444,12 +1420,11 @@ impl AdmissionTransaction<'_> {
                     .and_then(|sample| sample.source.clone());
             }
             decision.overlapping_turns = live;
-            if dispatch.context_tokens() >= decision.queued_prompt_tokens {
-                decision.queued_prompt_tokens = 0;
-            }
-            if (config.pd_mode && ledger.capacity_first())
-                || dispatch.context_tokens() > decision.context.tokens()
-            {
+            if !ledger.capacity_first() {
+                if dispatch.context_tokens() > decision.context.tokens() {
+                    decision.set_context_tokens(dispatch.context_tokens());
+                }
+            } else if config.pd_mode || dispatch.context_tokens() > decision.context.tokens() {
                 decision.context = dispatch.context_facts();
                 decision.context_shrink_observations = 0;
             }
@@ -1647,119 +1622,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-    }
-
-    #[tokio::test]
-    async fn legacy_turns_recheck_each_output_budget_and_forget_cancelled_hints() {
-        for cancel_before_admission in [false, true] {
-            let mut config = ProgramSchedulerConfig {
-                max_active_programs_per_target: 1,
-                ..Default::default()
-            };
-            config.progress_ttl.token_capacity = Some(1_000);
-            config.progress_ttl.decode_buffer_tokens = 100;
-            let scheduler = ProgramScheduler::new(config);
-            let owner = scheduler
-                .acquire(identity("owner"), 100, &[target()], None)
-                .await
-                .unwrap();
-            let head = register_turn(&scheduler, identity("queued"), 100);
-            let mut oversized = Some(register_turn(
-                &scheduler,
-                identity_with_expected_output("queued", 5_000),
-                100,
-            ));
-            if cancel_before_admission {
-                drop(oversized.take());
-                scheduler.complete(&owner, true, true, Some(100), None);
-                assert!(scheduler
-                    .test_ledger()
-                    .state
-                    .lock()
-                    .runtime
-                    .placement(head.handle().program())
-                    .is_some());
-            }
-            let small = register_turn(&scheduler, identity_with_expected_output("queued", 10), 100);
-            if !cancel_before_admission {
-                scheduler.complete(&owner, true, true, Some(100), None);
-            }
-            let dispatch = scheduler
-                .claim_dispatch(head.handle())
-                .expect("the head's default fits");
-            let first = head.finish(dispatch);
-            if let Some(oversized) = oversized {
-                assert!(scheduler.claim_dispatch(oversized.handle()).is_none());
-                assert!(scheduler.claim_dispatch(small.handle()).is_none());
-                drop(oversized);
-            }
-            let delta = || {
-                scheduler.test_ledger().state.lock().observations["rank-0"]
-                    .active_program_token_delta
-            };
-            assert_eq!(delta(), 200.0);
-            let dispatch = scheduler
-                .claim_dispatch(small.handle())
-                .expect("overlap is still allowed");
-            let second = small.finish(dispatch);
-            assert_eq!(delta(), 200.0);
-            scheduler.complete(&second, true, false, Some(100), None);
-            assert_eq!(delta(), 200.0);
-            scheduler.complete(&first, true, true, Some(100), None);
-            assert_eq!(delta(), 0.0);
-        }
-    }
-
-    #[tokio::test]
-    async fn legacy_cancellation_releases_an_unclaimed_heads_excess_budget() {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-        scheduler.sync_targets("model", &[target()]);
-        let head = register_turn(&scheduler, identity_with_expected_output("p", 700), 100);
-        let next = register_turn(&scheduler, identity("p"), 100);
-        let delta = || {
-            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta
-        };
-        assert_eq!(delta(), 800.0);
-        drop(head);
-        assert_eq!(
-            delta(),
-            100.0
-                + scheduler
-                    .test_ledger()
-                    .config
-                    .progress_ttl
-                    .decode_buffer_tokens as f64
-        );
-        let turn = scheduler.wait_dispatch(next, None).await.unwrap();
-        scheduler.complete(&turn, true, true, Some(100), None);
-        assert_eq!(delta(), 0.0);
-    }
-
-    #[tokio::test]
-    async fn legacy_promoted_default_budget_waits_for_capacity_or_force() {
-        for force in [false, true] {
-            let mut config = ProgramSchedulerConfig::default();
-            config.progress_ttl.token_capacity = Some(1_000);
-            config.progress_ttl.low_watermark_ratio = 1.0;
-            config.progress_ttl.decode_buffer_tokens = 100;
-            if force {
-                config.force_resume_timeout = Duration::ZERO;
-            }
-            let scheduler = ProgramScheduler::new(config);
-            let first = scheduler
-                .acquire(
-                    identity_with_expected_output("p", 10),
-                    950,
-                    &[target()],
-                    None,
-                )
-                .await
-                .unwrap();
-            let next = register_turn(&scheduler, identity("p"), 950);
-            scheduler.complete(&first, true, false, Some(950), None);
-            assert!(scheduler.claim_dispatch(next.handle()).is_none());
-            assert_eq!(scheduler.claim_dispatch(next.handle()).is_some(), force);
-        }
     }
 
     #[tokio::test]
@@ -2197,61 +2059,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_overlap_checks_the_same_prompt_it_charges() {
-        for cancel in [true, false] {
-            let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-            scheduler.sync_targets("model", &[target()]);
-            let ledger = scheduler.test_ledger();
-            let now = Instant::now();
-            let mut state = ledger.state.lock();
-            let head = retain_output_turn(&scheduler, &mut state, now, "p", 100, 10);
-            let large = retain_output_turn(&scheduler, &mut state, now, "p", 600, 20);
-            retain_output_turn(&scheduler, &mut state, now, "p", 100, 30);
-            if cancel {
-                drop(state);
-                ledger.cancel_retained_request(&large);
-                state = ledger.state.lock();
-            }
-            let expected = if cancel { 110.0 } else { 610.0 };
-            admit_with_charge(ledger, &mut state, now, &head, expected);
-            assert_eq!(ledger.target_usage(&state, "rank-0", now), expected);
-        }
-    }
-
-    #[test]
-    fn legacy_cancel_keeps_the_largest_remaining_prompt_until_claim() {
-        for claimed in 0..=2 {
-            let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-            scheduler.sync_targets("model", &[target()]);
-            let ledger = scheduler.test_ledger();
-            let now = Instant::now();
-            let mut state = ledger.state.lock();
-            let [first, second, large, last] = [100, 400, 700, 250]
-                .map(|prompt| retain_output_turn(&scheduler, &mut state, now, "p", prompt, 50));
-            admit_with_charge(ledger, &mut state, now, &first, 750.0);
-            drop(state);
-            let mut running = Vec::new();
-            for handle in [&first, &second].into_iter().take(claimed) {
-                running.push(scheduler.claim_dispatch(handle).unwrap());
-            }
-            let usage = || ledger.target_usage(&ledger.state.lock(), "rank-0", now);
-            ledger.cancel_retained_request(&large);
-            assert_eq!(usage(), 450.0);
-            if claimed < 2 {
-                ledger.cancel_retained_request(&second);
-                assert_eq!(usage(), 300.0);
-            }
-            ledger.cancel_retained_request(&last);
-            assert_eq!(usage(), if claimed == 2 { 450.0 } else { 150.0 });
-            ledger.cancel_retained_request(&first);
-            for dispatch in running {
-                scheduler.complete(&dispatch, true, true, None, None);
-            }
-            assert_eq!(usage(), 0.0);
-        }
-    }
-
-    #[test]
     fn expected_output_length_replaces_default_request_capacity() {
         let mut config = ProgramSchedulerConfig::default();
         config.progress_ttl.token_capacity = Some(1_000);
@@ -2622,9 +2429,7 @@ mod tests {
 
     #[tokio::test]
     async fn marked_program_continuation_does_not_double_count_growth() {
-        let mut config = ProgramSchedulerConfig::default();
-        config.progress_ttl.token_capacity = Some(1_000);
-        let scheduler = ProgramScheduler::new(config);
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
         let target = target();
         let first = scheduler
             .acquire(
@@ -2642,10 +2447,12 @@ mod tests {
                 .get_mut(first.program())
                 .unwrap()
                 .pause_when_idle = true;
+            state
+                .observations
+                .get_mut("rank-0")
+                .unwrap()
+                .active_program_token_delta = 100.0;
         }
-        // Measure the original reservation. Only the next 100 tokens of
-        // growth should appear in the post-sample delta.
-        pd_observe(&scheduler, 0.2);
         let second = scheduler
             .acquire(
                 identity("marked"),
@@ -2664,6 +2471,7 @@ mod tests {
         scheduler.complete(&first, true, false, Some(100), Some(0.1));
         scheduler.complete(&second, true, true, Some(200), Some(0.1));
     }
+
     fn capacity_scheduler() -> ProgramScheduler {
         let mut config = ProgramSchedulerConfig {
             capacity_first_binding: true,
