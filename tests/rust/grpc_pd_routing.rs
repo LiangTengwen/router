@@ -549,6 +549,50 @@ async fn grpc_program_validates_workers_and_labels_every_rank_on_add() {
 }
 
 #[tokio::test]
+async fn grpc_program_holds_decode_permit_until_abort_finishes() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let prefill = program_prefill(None).await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        abort_gate: Some(gate.clone()),
+        ..slow_decode()
+    })
+    .await;
+    let (url, metrics) = program_metrics().await;
+    let mut config = grpc_program_config(&[&prefill], &decode, 2, &url);
+    config
+        .program_scheduling
+        .as_mut()
+        .unwrap()
+        .pd
+        .max_decode_requests_per_target = 1;
+    let router = program_round_robin(&[&prefill], &decode, 1, config).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    let d = router
+        .worker_registry()
+        .get_by_url(&decode.grpc_url)
+        .unwrap();
+    let first = worker_change_turn("first", &[1, 2, 3], true);
+    let response = router.route_completion(None, &first, None).await;
+    assert!(response.status().is_success());
+    drop(response);
+    wait_for_abort(&decode, &decode.captured()[0].request_id).await;
+    assert_eq!(d.load(), 1);
+    let next = worker_change_turn("next", &[4, 5, 6], true);
+    let mut waiting = Box::pin(router.route_completion(None, &next, None));
+    assert!(timeout(Duration::from_millis(80), &mut waiting)
+        .await
+        .is_err());
+    assert_eq!(prefill.captured().len(), 1);
+    gate.add_permits(2);
+    let response = timeout(Duration::from_secs(2), waiting).await.unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(decode.captured().len(), 2);
+    drop(response);
+    wait_for_idle(d.as_ref()).await;
+    metrics.abort();
+}
+
+#[tokio::test]
 async fn grpc_program_holds_prefill_permit_until_abort_retries_finish() {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let hold_p = HoldGate::hold_all();

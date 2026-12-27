@@ -277,11 +277,7 @@ impl PdRuntime {
                 }),
             )
             .await;
-        Ok(settle_grpc_response(
-            attempt.track_response(result),
-            streaming,
-            completion,
-        ))
+        Ok(settle_grpc_response(result, streaming, completion))
     }
 
     /// P/D dispatch on `grpc://` pools for chat and token-id completions. The connector JSON is the same as on the
@@ -482,7 +478,8 @@ impl PdRuntime {
         }
 
         attempt.begin_decode();
-        let response = self
+        let program = observer.is_some();
+        let rpc = self
             .grpc_frontend
             .dispatch_decode_observed(
                 decode_worker.url(),
@@ -491,10 +488,18 @@ impl PdRuntime {
                 decode_params,
                 observer,
             )
-            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
-            .await;
+            .instrument(attempt.dispatch_span(KvDecisionStage::Decode));
+        let response = if program {
+            attempt.program_decode(rpc).await
+        } else {
+            rpc.await
+        };
         let decode_outcome = grpc_decode_outcome(&response);
-        let response = own_grpc_decode(response, attempt);
+        let response = if program {
+            crate::routers::http::producer_stream::own_grpc_producer(response)
+        } else {
+            own_grpc_decode(response, attempt)
+        };
 
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());

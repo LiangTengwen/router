@@ -721,11 +721,23 @@ impl std::fmt::Debug for PdAttempt {
 
 /// Body ownership releases D even when a producer still holds another clone
 /// of the attempt handle. The last attempt clone separately cleans up P.
-struct DecodeBodyGuard(PdAttempt);
+struct DecodeBodyGuard {
+    attempt: PdAttempt,
+    cleanup: Option<tokio::sync::oneshot::Receiver<()>>,
+}
 
 impl Drop for DecodeBodyGuard {
     fn drop(&mut self) {
-        self.0.finish_decode();
+        if let Some(mut done) = self.cleanup.take() {
+            if matches!(
+                done.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
+                self.attempt.drain_leg(Stage::Decode, done);
+                return;
+            }
+        }
+        self.attempt.finish_decode();
     }
 }
 
@@ -924,20 +936,47 @@ impl PdAttempt {
     /// Own occupancy through EOF, stream failure, or early client body drop.
     /// Capturing the guard in unfold's state also covers an unpolled body.
     pub fn track_body(self, body: Body) -> Body {
+        DecodeBodyGuard {
+            attempt: self,
+            cleanup: None,
+        }
+        .track(body)
+    }
+
+    /// Own D before the first poll, then transfer ownership to the stream.
+    /// A collected response still releases immediately on a clean finish.
+    pub(super) async fn program_decode(
+        &self,
+        rpc: impl std::future::Future<Output = axum::response::Response>,
+    ) -> axum::response::Response {
+        let (rpc, done) = crate::backend::grpc::track_leg(rpc);
+        let guard = DecodeBodyGuard {
+            attempt: self.clone(),
+            cleanup: Some(done),
+        };
+        let response = rpc.await;
+        if response
+            .extensions()
+            .get::<crate::backend::grpc::GrpcStreamTask>()
+            .is_some()
+        {
+            response.map(|body| guard.track(body))
+        } else {
+            response
+        }
+    }
+}
+
+impl DecodeBodyGuard {
+    fn track(self, body: Body) -> Body {
         let stream = futures_util::stream::unfold(
-            (body.into_data_stream(), DecodeBodyGuard(self)),
-            |(mut stream, attempt)| async move {
-                match stream.next().await {
-                    Some(Ok(bytes)) => Some((Ok(bytes), (stream, attempt))),
-                    Some(Err(error)) => {
-                        attempt.0.finish_decode();
-                        Some((Err(error), (stream, attempt)))
-                    }
-                    None => {
-                        attempt.0.finish_decode();
-                        None
-                    }
+            (body.into_data_stream(), Some(self)),
+            |(mut stream, mut guard)| async move {
+                let chunk = stream.next().await?;
+                if chunk.is_err() {
+                    guard.take();
                 }
+                Some((chunk, (stream, guard)))
             },
         );
         Body::from_stream(stream)

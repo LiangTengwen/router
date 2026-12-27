@@ -129,8 +129,8 @@ The active ledger tracks unweighted work.
 Each Prefill rank grants execution permits in FIFO order. A cancelled gRPC
 Prefill keeps its permit until abort cleanup finishes. Cancelling sequential
 Prefill immediately releases the unused Decode permit. Once Decode starts,
-dropping a response stream can release its permit while the worker's abort
-is still in progress. Set
+the Program holds its Decode permit through stream cancellation and the
+bounded gRPC Abort attempts, including a D-local prefill. Set
 `pd.max_decode_requests_per_target` to cap execution requests on each D
 rank before they reach P. Set `pd.decode_priority_max_wait_seconds` to enable
 Decode cost ordering. Age starts when a request queues for a Decode permit.

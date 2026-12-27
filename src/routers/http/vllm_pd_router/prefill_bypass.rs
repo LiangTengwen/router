@@ -388,20 +388,18 @@ impl PdRuntime {
         attempt.begin_decode();
         let start = Instant::now();
         RouterMetrics::record_pd_decode_request(decode.base_url());
-        let response = self
-            .grpc_frontend
-            .dispatch_decode_observed(
-                decode.url(),
-                prepared.clone(),
-                uuid::Uuid::new_v4().to_string(),
-                Some(serde_json::json!({
-                    "do_remote_prefill": false,
-                    "do_remote_decode": false,
-                    "max_local_prefill_tokens": worker_limit,
-                })),
-                Some(turn.engine_observer()),
-            )
-            .await;
+        let rpc = self.grpc_frontend.dispatch_decode_observed(
+            decode.url(),
+            prepared.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            Some(serde_json::json!({
+                "do_remote_prefill": false,
+                "do_remote_decode": false,
+                "max_local_prefill_tokens": worker_limit,
+            })),
+            Some(turn.engine_observer()),
+        );
+        let response = attempt.program_decode(rpc).await;
         let outcome = if response.extensions().get::<LocalPrefillRefused>().is_some() {
             "refused"
         } else {
@@ -414,11 +412,7 @@ impl PdRuntime {
             "dispatched"
         };
         metrics::counter!("vllm_router_pd_program_bypass_total", "outcome" => outcome).increment(1);
-        Some(
-            attempt
-                .clone()
-                .track_response(own_grpc_decode(response, &attempt)),
-        )
+        Some(super::super::producer_stream::own_grpc_producer(response))
     }
 
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
