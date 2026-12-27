@@ -68,7 +68,10 @@ the same rank cannot share separate Program concurrency limits.
 
 ## Static gRPC P/D
 
-Use `grpc://` URLs for every Prefill and Decode worker. The Router checks that
+Use static `grpc://` URLs and NIXL pull for every Prefill and Decode worker.
+A Program turn waits for Prefill and requires a valid pull handoff before
+dispatching Decode. Native requests keep the existing connector behavior.
+The Router checks that
 the workers accept token IDs and uses vLLM 0.30.0 or later for KV transfer.
 The same checks apply when adding workers at runtime. The Router records
 the served model name and aliases from the Control service on each rank.

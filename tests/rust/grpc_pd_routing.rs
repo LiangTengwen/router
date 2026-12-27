@@ -550,70 +550,44 @@ async fn grpc_program_validates_workers_and_labels_every_rank_on_add() {
 
 #[tokio::test]
 async fn grpc_program_holds_prefill_permit_until_abort_retries_finish() {
-    for concurrent in [false, true] {
-        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-        let hold_p = HoldGate::hold_all();
-        let hold_d = HoldGate::hold_all();
-        let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            hold: Some(hold_p.clone()),
-            abort_gate: Some(gate.clone()),
-            finish_kv_transfer_params: Some(prefill_kv()),
-            ..Default::default()
-        })
-        .await;
-        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            hold: concurrent.then(|| hold_d.clone()),
-            ..Default::default()
-        })
-        .await;
-        let (metrics_url, metrics) = program_metrics().await;
-        let router = if concurrent {
-            decode
-                .state
-                .stream_failures_remaining
-                .store(1, Ordering::Relaxed);
-            let config = grpc_program_config(&[&prefill], &decode, 2, &metrics_url);
-            mooncake_router_with_config(&prefill, &decode, config)
-                .await
-                .0
-        } else {
-            worker_change_router(&[&prefill], &decode, 2, &metrics_url).await
-        };
-        let first = worker_change_turn("cancel", &[1, 2, 3], false);
-        let mut started = Box::pin(router.route_completion(None, &first, None));
-        expect_held_prefill(&prefill, &mut started).await;
-        if concurrent {
-            // The Decode stream fails while Prefill is still running.
-            hold_d.release();
-            let result = timeout(Duration::from_secs(2), started).await.unwrap();
-            assert!(!result.status().is_success());
-        } else {
-            // A sequential NIXL request can be cancelled before Prefill replies.
-            drop(started);
-        }
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let hold_p = HoldGate::hold_all();
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(hold_p.clone()),
+        abort_gate: Some(gate.clone()),
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let (metrics_url, metrics) = program_metrics().await;
+    let router = worker_change_router(&[&prefill], &decode, 2, &metrics_url).await;
+    let first = worker_change_turn("cancel", &[1, 2, 3], false);
+    let mut started = Box::pin(router.route_completion(None, &first, None));
+    expect_held_prefill(&prefill, &mut started).await;
+    drop(started);
 
-        let id = prefill.captured()[0].request_id.clone();
-        let worker = router
-            .worker_registry()
-            .get_by_url(&prefill.grpc_url)
-            .unwrap();
-        let next = worker_change_turn("next", &[4, 5, 6], false);
-        let mut waiting = Box::pin(router.route_completion(None, &next, None));
-        for count in 1..=2 {
-            wait_for_aborts(&prefill, &id, count).await;
-            assert_eq!(worker.load(), 1);
-            assert!(timeout(Duration::from_millis(80), &mut waiting)
-                .await
-                .is_err());
-            assert_eq!(prefill.captured().len(), 1);
-            gate.add_permits(1);
-        }
-        hold_p.release();
-        let response = timeout(Duration::from_secs(2), waiting).await.unwrap();
-        assert!(response.status().is_success());
-        assert_eq!(prefill.captured()[1].token_ids, vec![4, 5, 6]);
-        metrics.abort();
+    let id = prefill.captured()[0].request_id.clone();
+    let worker = router
+        .worker_registry()
+        .get_by_url(&prefill.grpc_url)
+        .unwrap();
+    let next = worker_change_turn("next", &[4, 5, 6], false);
+    let mut waiting = Box::pin(router.route_completion(None, &next, None));
+    for count in 1..=2 {
+        wait_for_aborts(&prefill, &id, count).await;
+        assert_eq!(worker.load(), 1);
+        assert!(timeout(Duration::from_millis(80), &mut waiting)
+            .await
+            .is_err());
+        assert_eq!(prefill.captured().len(), 1);
+        gate.add_permits(1);
     }
+    hold_p.release();
+    let response = timeout(Duration::from_secs(2), waiting).await.unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(prefill.captured()[1].token_ids, vec![4, 5, 6]);
+    metrics.abort();
 }
 
 #[tokio::test]
@@ -711,51 +685,19 @@ async fn sequential_grpc_program_does_not_send_decode_to_a_drained_registration(
 }
 
 #[tokio::test]
-async fn concurrent_grpc_program_does_not_restore_stale_push_identity() {
-    for native in [false, true] {
-        check_push_replacement(native).await;
-    }
-}
-
-async fn check_push_replacement(native: bool) {
-    let second = HoldGate::new(1);
-    let third = HoldGate::new(2);
+async fn grpc_program_does_not_dispatch_decode_on_a_push_handoff() {
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         finish_kv_transfer_params: Some(push_kv()),
-        hold: Some(third.clone()),
-        progress_gate: Some(second.clone()),
         ..Default::default()
     })
     .await;
     let decode = MockVllmRsServer::spawn().await;
-    let (metrics_url, metrics) = program_metrics().await;
-    let router = worker_change_router(&[&prefill], &decode, 1, &metrics_url).await;
-    let request = worker_change_turn("seed", &[1, 2, 3], false);
-    drain_success(router.route_completion(None, &request, None).await).await;
-    prefill.state.captured.lock().unwrap().clear();
-    decode.state.captured.lock().unwrap().clear();
-
-    // Both legs have started using the original Prefill's push identity.
-    let mut request = worker_change_turn("overlap", &[1, 2, 3], false);
-    if native {
-        request.other.remove("vllm_xargs");
-    }
-    let mut turn = Box::pin(router.route_completion(None, &request, None));
-    expect_held_prefill(&prefill, &mut turn).await;
-    expect_held_prefill(&decode, &mut turn).await;
-    replace_grpc_prefill(&router, &prefill).await;
-    second.release();
-    drain_success(turn.await).await;
-
-    // The replacement must teach the router its identity before Decode starts.
-    prefill.state.captured.lock().unwrap().clear();
-    let request = worker_change_turn("replacement", &[1, 2, 3], false);
-    let mut turn = Box::pin(router.route_completion(None, &request, None));
-    expect_held_prefill(&prefill, &mut turn).await;
-    assert!(timeout(Duration::from_millis(80), &mut turn).await.is_err());
-    assert_eq!(decode.captured().len(), 1);
-    third.release();
-    drain_success(turn.await).await;
+    let (url, metrics) = program_metrics().await;
+    let router = worker_change_router(&[&prefill], &decode, 1, &url).await;
+    let request = worker_change_turn("push", &[1, 2, 3], false);
+    let response = router.route_completion(None, &request, None).await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(decode.captured().is_empty());
     metrics.abort();
 }
 

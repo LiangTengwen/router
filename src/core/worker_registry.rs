@@ -1142,7 +1142,7 @@ mod tests {
         worker.record_outcome(false);
         worker.record_policy_decision("kv_aware");
         let discovered = BasicWorker::new("http://discovered".into(), WorkerType::Decode)
-            .with_discovery(std::sync::Weak::<[u8; 0]>::new());
+            .with_discovery_metrics();
         discovered.record_policy_decision("kv_aware");
         discovered.record_outcome(true);
         assert!(handle

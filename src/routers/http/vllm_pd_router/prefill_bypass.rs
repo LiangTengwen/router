@@ -271,7 +271,9 @@ impl PdRuntime {
             || self.use_discovery
             || self.kv_connector != KvConnector::Nixl
             || !eligible_request(path, request)
-            || self.get_nixl_push_identity(plan.worker.as_ref()).is_some()
+            || self
+                .get_nixl_push_identity(plan.worker.base_url(), plan.worker.dp_rank())
+                .is_some()
         {
             return None;
         }

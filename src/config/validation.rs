@@ -19,6 +19,7 @@ impl ProgramSchedulingConfig {
     pub(crate) fn validate_pd_transport(
         &self,
         grpc: bool,
+        connector: KvConnector,
         prefill: &PolicyConfig,
     ) -> Result<(), String> {
         if !grpc
@@ -31,6 +32,9 @@ impl ProgramSchedulingConfig {
                 "Program placement, Progress-TTL and execution limits require gRPC P/D workers"
                     .into(),
             );
+        }
+        if grpc && connector != KvConnector::Nixl {
+            return Err("gRPC Program P/D requires NIXL pull".into());
         }
         if grpc && matches!(prefill, PolicyConfig::CacheAware { .. }) {
             return Err("gRPC Program scheduling does not support cache_aware Prefill".into());
@@ -902,7 +906,11 @@ impl ConfigValidator {
                         .iter()
                         .any(|url| crate::backend::is_grpc_url(url));
                 program
-                    .validate_pd_transport(grpc, config.mode.get_prefill_policy(&config.policy))
+                    .validate_pd_transport(
+                        grpc,
+                        config.kv_connector,
+                        config.mode.get_prefill_policy(&config.policy),
+                    )
                     .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
                 if (grpc || config.connection_mode == ConnectionMode::Grpc)
                     && (decode_urls.is_empty()
@@ -2088,6 +2096,11 @@ mod tests {
         ]
         .into();
         ConfigValidator::validate(&grpc).unwrap();
+        let mut invalid = grpc.clone();
+        invalid.kv_connector = KvConnector::Mooncake;
+        let err = ConfigValidator::validate(&invalid).unwrap_err();
+        assert!(err.to_string().contains("NIXL pull"), "{err}");
+
         let mut invalid = grpc.clone();
         invalid
             .program_scheduling

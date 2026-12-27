@@ -662,7 +662,7 @@ impl PdRuntime {
         }
         let (prefill_response_json, decode_response) = result?;
         if let Some(json) = prefill_response_json.as_ref() {
-            self.cache_nixl_push_identity(prefill_worker.as_ref(), &json["kv_transfer_params"]);
+            self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
         }
 
         // Mooncake previously used the sequential path's full URL labels.

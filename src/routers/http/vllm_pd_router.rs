@@ -44,7 +44,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Once, RwLock, Weak};
+use std::sync::{Arc, Once, RwLock};
 use std::time::Instant;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, info, warn, Instrument};
@@ -66,18 +66,6 @@ const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 struct RequestProfiling {
     prefill: Option<Uuid>,
     decode: Option<Uuid>,
-}
-
-#[derive(Debug)]
-struct NixlPrefillInfo {
-    owner: NixlOwner,
-    identity: Value,
-}
-
-#[derive(Debug)]
-enum NixlOwner {
-    Registered(Weak<dyn Worker>),
-    Discovered(Weak<[u8]>),
 }
 
 /// Mooncake prefill bootstrap info (engine_id per dp_rank)
@@ -159,7 +147,7 @@ struct PdRuntime {
     /// Runtime registration and per-request snapshots are tracked in #209.
     mooncake_prefill_info: Arc<MooncakePrefillTable>,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
-    nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, NixlPrefillInfo>>>,
+    nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
     grpc_frontend: crate::backend::EngineFrontend,
 }
@@ -458,38 +446,17 @@ async fn read_response_body(
     Ok(ResponseBody::Buffered(Bytes::from(buffered)))
 }
 
-/// Cancellation skips the normal error branches. Keep each charge and the
-/// Program Prefill permit through the corresponding bounded Abort.
+/// While both legs are owned here, cancellation skips the normal error
+/// branches. Keep each charge through its own bounded Abort in either case.
 struct PendingGrpcLegs<'a> {
     attempt: &'a PdAttempt,
-    prefill: Option<tokio::sync::oneshot::Receiver<()>>,
-    prefill_permit: Option<OwnedSemaphorePermit>,
-    decode: Option<tokio::sync::oneshot::Receiver<()>>,
-}
-
-impl PendingGrpcLegs<'_> {
-    fn finish_prefill(&mut self) {
-        self.attempt.finish_prefill();
-        self.prefill = None;
-        self.prefill_permit = None;
-    }
+    pending: Option<[tokio::sync::oneshot::Receiver<()>; 2]>,
 }
 
 impl Drop for PendingGrpcLegs<'_> {
     fn drop(&mut self) {
-        if let Some(prefill) = self.prefill.take() {
-            if self.decode.is_none() {
-                // Sequential dispatch stopped before Decode started. Its
-                // reservation and execution permit need no backend cleanup.
-                self.attempt.finish_decode();
-            }
-            let permit = self.prefill_permit.take();
-            self.attempt.drain_leg(Stage::Prefill, async move {
-                let _ = prefill.await;
-                drop(permit);
-            });
-        }
-        if let Some(decode) = self.decode.take() {
+        if let Some([prefill, decode]) = self.pending.take() {
+            self.attempt.drain_leg(Stage::Prefill, prefill);
             self.attempt.drain_leg(Stage::Decode, decode);
         }
     }
@@ -982,16 +949,17 @@ impl PdRuntime {
             }
             KvConnector::MooncakeV2 => prefill_response_json?.get("kv_transfer_params").cloned(),
             KvConnector::Nixl => {
-                let identity = if let Some(json) = prefill_response_json {
+                if let Some(json) = prefill_response_json {
                     let kvt = json.get("kv_transfer_params")?;
                     if !Self::is_nixl_push_mode(kvt) {
                         return Some(kvt.clone());
                     }
-                    self.cache_nixl_push_identity(prefill_worker, kvt)
-                } else {
-                    None
                 }
-                .or_else(|| self.get_nixl_push_identity(prefill_worker))?;
+                let identity = self.ensure_nixl_push_identity(
+                    prefill_url,
+                    prefill_dp_rank,
+                    prefill_response_json,
+                )?;
                 Some(Self::build_nixl_push_decode_params(
                     &identity,
                     request_id?,
@@ -1008,7 +976,7 @@ impl PdRuntime {
 
     fn invalid_grpc_handoff(&self, prefill: &str, path: &str, started: Instant) -> Response {
         let message = if self.kv_connector == KvConnector::Nixl {
-            "Prefill returned no valid NIXL pull handoff after local Prefill refusal"
+            "Program Prefill returned no valid NIXL pull handoff"
         } else {
             "Prefill returned no valid Mooncake V2 KV handoff"
         };
@@ -1162,59 +1130,55 @@ impl PdRuntime {
         })
     }
 
-    fn get_nixl_push_identity(&self, worker: &dyn Worker) -> Option<Value> {
-        let info = self.nixl_prefill_info.read().unwrap();
-        let ranks = info.get(worker.base_url())?;
-        let cached = match worker.dp_rank() {
-            Some(rank) => ranks.get(&rank),
-            None => ranks.values().next(),
-        }?;
-        let live = match &cached.owner {
-            NixlOwner::Registered(owner) => owner.upgrade().is_some_and(|current| {
-                std::ptr::addr_eq(current.as_ref(), worker)
-                    && self.pd_router.worker_registry.is_current(&current)
-            }),
-            NixlOwner::Discovered(owner) => worker
-                .load_state()?
-                .discovery_owner
-                .as_ref()
-                .is_some_and(|current| owner.ptr_eq(current) && owner.strong_count() > 0),
-        };
-        live.then(|| cached.identity.clone())
+    fn get_nixl_push_identity(&self, prefill_url: &str, dp_rank: Option<usize>) -> Option<Value> {
+        let identity = self.get_nixl_info(prefill_url, dp_rank)?;
+        Self::is_nixl_push_mode(&identity).then_some(identity)
     }
 
-    fn cache_nixl_push_identity(&self, worker: &dyn Worker, params: &Value) -> Option<Value> {
-        let identity = Self::nixl_push_identity_from_kvt(params)?;
-        let mut info = self.nixl_prefill_info.write().unwrap();
-        // Native and Program requests share this cache. A draining worker's
-        // response is valid for its own transfer, but must not replace a new registration.
-        let owner =
-            if let Some(owner) = worker.load_state().and_then(|s| s.discovery_owner.as_ref()) {
-                if owner.strong_count() == 0 {
-                    return Some(identity);
-                }
-                NixlOwner::Discovered(owner.clone())
-            } else {
-                let Some(current) = self
-                    .pd_router
-                    .worker_registry
-                    .get_by_url(worker.url())
-                    .filter(|current| std::ptr::addr_eq(current.as_ref(), worker))
-                else {
-                    return Some(identity);
-                };
-                NixlOwner::Registered(Arc::downgrade(&current))
-            };
-        info.entry(worker.base_url().to_owned())
-            .or_default()
-            .insert(
-                worker.dp_rank().unwrap_or(0),
-                NixlPrefillInfo {
-                    owner,
-                    identity: identity.clone(),
-                },
-            );
+    fn ensure_nixl_push_identity(
+        &self,
+        prefill_url: &str,
+        dp_rank: Option<usize>,
+        prefill_response_json: Option<&Value>,
+    ) -> Option<Value> {
+        if let Some(identity) = self.get_nixl_push_identity(prefill_url, dp_rank) {
+            return Some(identity);
+        }
+        let identity = prefill_response_json
+            .and_then(|json| json.get("kv_transfer_params"))
+            .and_then(Self::nixl_push_identity_from_kvt)?;
+        self.store_nixl_info(prefill_url, dp_rank, identity.clone());
         Some(identity)
+    }
+
+    fn maybe_cache_nixl_push_identity(
+        &self,
+        prefill_url: &str,
+        dp_rank: Option<usize>,
+        prefill_response_json: &Value,
+    ) {
+        if let Some(identity) = prefill_response_json
+            .get("kv_transfer_params")
+            .and_then(Self::nixl_push_identity_from_kvt)
+        {
+            self.store_nixl_info(prefill_url, dp_rank, identity);
+        }
+    }
+
+    fn get_nixl_info(&self, prefill_url: &str, dp_rank: Option<usize>) -> Option<Value> {
+        let info = self.nixl_prefill_info.read().unwrap();
+        let per_rank = info.get(prefill_url)?;
+        match dp_rank {
+            Some(rank) => per_rank.get(&rank).cloned(),
+            None => per_rank.values().next().cloned(),
+        }
+    }
+
+    fn store_nixl_info(&self, prefill_url: &str, dp_rank: Option<usize>, identity: Value) {
+        let mut info = self.nixl_prefill_info.write().unwrap();
+        info.entry(prefill_url.to_string())
+            .or_default()
+            .insert(dp_rank.unwrap_or(0), identity);
     }
 
     /// A bare URL evicts every rank; a `@rank` URL evicts only that rank.
@@ -1316,7 +1280,8 @@ impl PdRuntime {
             DecodePoolSource::Registry => self.pd_router.worker_registry.get_decode_workers(),
             DecodePoolSource::Discovery => self
                 .discovery_candidates(
-                    self.service_registry.registrations(ServiceType::Decode),
+                    self.service_registry
+                        .get_instance_snapshots(ServiceType::Decode),
                     ServiceType::Decode,
                 )
                 .unwrap_or_else(|error| {
@@ -1340,7 +1305,7 @@ impl PdRuntime {
 
     fn discovery_candidates(
         &self,
-        instances: Vec<(String, Weak<[u8]>, Option<usize>)>,
+        instances: Vec<(String, String, Option<usize>)>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         // Keep the single-rank MoRI-IO default when no DP size is advertised.
@@ -1351,11 +1316,11 @@ impl PdRuntime {
         Self::expand_discovery_candidates(instances, service_type, min_dp, |_, _| {})
     }
 
-    fn expand_discovery_candidates(
-        instances: Vec<(String, Weak<[u8]>, Option<usize>)>,
+    fn expand_discovery_candidates<T>(
+        instances: Vec<(String, T, Option<usize>)>,
         service_type: ServiceType,
         min_dp: usize,
-        mut register: impl FnMut(&str, &Weak<[u8]>),
+        mut register: impl FnMut(&str, &T),
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
         for (address, owner, registered_dp_size) in instances {
@@ -1372,12 +1337,12 @@ impl PdRuntime {
                 let worker: Arc<dyn Worker> = match rank {
                     Some(rank) => Arc::new(
                         DPAwareWorker::new(url.clone(), rank, dp_size, role.clone())
-                            .with_discovery(owner.clone()),
+                            .with_discovery_metrics(),
                     ),
                     None => Arc::new(
                         BasicWorker::new(url.clone(), role.clone())
                             .with_dp_size(dp_size)
-                            .with_discovery(owner.clone()),
+                            .with_discovery_metrics(),
                     ),
                 };
                 register(worker.url(), &owner);
@@ -1457,9 +1422,10 @@ impl PdRuntime {
             // discovery-backed Nixl pool keeps its admission pick.
             KvConnector::Nixl => {
                 !self.use_discovery
-                    && prefill_workers
-                        .iter()
-                        .all(|worker| self.get_nixl_push_identity(worker.as_ref()).is_none())
+                    && prefill_workers.iter().all(|worker| {
+                        self.get_nixl_push_identity(worker.base_url(), worker.dp_rank())
+                            .is_none()
+                    })
             }
             KvConnector::Mooncake | KvConnector::MooncakeV2 => true,
             KvConnector::MoriIO => false,
@@ -1482,7 +1448,8 @@ impl PdRuntime {
         prefill_pins_commitment(
             self.kv_connector,
             prefill_response,
-            self.get_nixl_push_identity(prefill_worker).is_some(),
+            self.get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
+                .is_some(),
         )
     }
 }
@@ -1594,7 +1561,10 @@ impl PdRuntime {
     fn program_prefill_candidates(&self) -> Result<Vec<ProgramPrefillCandidate>, String> {
         if self.use_discovery {
             let mut candidates = Vec::new();
-            for snapshot in self.service_registry.registrations(ServiceType::Prefill) {
+            for snapshot in self
+                .service_registry
+                .get_instance_snapshots(ServiceType::Prefill)
+            {
                 let id = pd_program_adapter::discovered_target(&snapshot.0).id;
                 for worker in self.discovery_candidates(vec![snapshot], ServiceType::Prefill)? {
                     candidates.push((id.clone(), worker));
@@ -1695,7 +1665,7 @@ impl PdRuntime {
         if self.use_discovery {
             let selected_registrations = self
                 .service_registry
-                .registrations(ServiceType::Prefill)
+                .get_instance_snapshots(ServiceType::Prefill)
                 .into_iter()
                 .filter(|(address, _, _)| {
                     pd_program_adapter::discovered_target(address).id == prefill_id
@@ -1891,7 +1861,7 @@ impl PdRuntime {
     ) -> Option<(Value, Value, String)> {
         let concurrent = match self.kv_connector {
             KvConnector::Nixl => self
-                .get_nixl_push_identity(prefill_worker.as_ref())
+                .get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
                 .is_some(),
             KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write),
             // V1 has the transfer ID and bootstrap metadata at admission.
@@ -1958,6 +1928,7 @@ impl VllmPDRouter {
                     && decode_urls
                         .iter()
                         .all(|url| crate::backend::is_grpc_url(url)),
+                kv_connector,
                 ctx.router_config
                     .mode
                     .get_prefill_policy(&ctx.router_config.policy),
@@ -2260,7 +2231,7 @@ impl RouterTrait for VllmPDRouter {
             let prefill_workers = match self.runtime.discovery_candidates(
                 self.runtime
                     .service_registry
-                    .registrations(ServiceType::Prefill),
+                    .get_instance_snapshots(ServiceType::Prefill),
                 ServiceType::Prefill,
             ) {
                 Ok(workers) => workers,
@@ -2269,7 +2240,7 @@ impl RouterTrait for VllmPDRouter {
             let decode_workers = match self.runtime.discovery_candidates(
                 self.runtime
                     .service_registry
-                    .registrations(ServiceType::Decode),
+                    .get_instance_snapshots(ServiceType::Decode),
                 ServiceType::Decode,
             ) {
                 Ok(workers) => workers,
@@ -3942,7 +3913,7 @@ mod tests {
                     socket.shutdown().await.unwrap();
                 });
                 let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
-                    prefill_url,
+                    prefill_url.clone(),
                     WorkerType::Prefill {
                         bootstrap_port: None,
                     },
@@ -3950,8 +3921,12 @@ mod tests {
                 let decode: Arc<dyn Worker> =
                     Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
                 if concurrent {
-                    router.worker_registry().register(prefill.clone());
-                    seed_nixl(&router, prefill.as_ref());
+                    router.runtime.store_nixl_info(
+                        &prefill_url,
+                        None,
+                        json!({"transfer_mode": "push", "remote_engine_id": "P",
+                            "remote_host": "127.0.0.1", "remote_port": 1234}),
+                    );
                 }
                 let recorder =
                     metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -4470,11 +4445,7 @@ mod tests {
             assert_eq!(
                 router
                     .runtime
-                    .get_nixl_push_identity(
-                        router.runtime.program_prefill_candidates().unwrap()[0]
-                            .1
-                            .as_ref()
-                    )
+                    .get_nixl_push_identity(&format!("http://{address}/p"), None)
                     .is_some(),
                 push
             );
@@ -5739,11 +5710,13 @@ mod tests {
             }
             let mut router = Arc::new(router);
             if concurrent && connector == KvConnector::Nixl {
-                seed_nixl(
-                    &router,
-                    router.runtime.program_prefill_candidates().unwrap()[0]
-                        .1
-                        .as_ref(),
+                router.runtime.store_nixl_info(
+                    &p,
+                    None,
+                    json!({
+                        "transfer_mode": "push", "remote_engine_id": "P",
+                        "remote_host": "127.0.0.1", "remote_port": 1234,
+                    }),
                 );
             }
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -7085,11 +7058,7 @@ mod tests {
         let router = test_vllm_pd_router().await.runtime;
         let workers = router
             .discovery_candidates(
-                vec![(
-                    "worker:8000@1".into(),
-                    Weak::<[u8; 0]>::new() as Weak<[u8]>,
-                    Some(2),
-                )],
+                vec![("worker:8000@1".into(), String::new(), Some(2))],
                 ServiceType::Prefill,
             )
             .unwrap();
@@ -7121,13 +7090,7 @@ mod tests {
             for rank in [2, 5] {
                 let instances = [1, rank]
                     .into_iter()
-                    .map(|rank| {
-                        (
-                            format!("worker:8000@{rank}"),
-                            Weak::<[u8; 0]>::new() as Weak<[u8]>,
-                            Some(2),
-                        )
-                    })
+                    .map(|rank| (format!("worker:8000@{rank}"), String::new(), Some(2)))
                     .collect();
                 let error = router
                     .runtime
@@ -7360,10 +7323,19 @@ mod tests {
             let decode: Arc<dyn Worker> =
                 Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
             let router = nixl_router().await;
-            router.worker_registry().register(prefill.clone());
             if concurrent {
-                seed_nixl(&router, prefill.as_ref());
+                router.runtime.store_nixl_info(
+                    prefill.base_url(),
+                    None,
+                    json!({
+                        "transfer_mode": "push",
+                        "remote_engine_id": "prefill-engine",
+                        "remote_host": "127.0.0.1",
+                        "remote_port": 1234,
+                    }),
+                );
             }
+            router.runtime.pd_router.worker_registry.register(prefill);
             router.runtime.pd_router.worker_registry.register(decode);
 
             let response = router
@@ -7500,13 +7472,6 @@ mod tests {
         ))
     }
 
-    fn seed_nixl(router: &VllmPDRouter, worker: &dyn Worker) {
-        router
-            .runtime
-            .cache_nixl_push_identity(worker, &nixl_push_prefill_response()["kv_transfer_params"])
-            .unwrap();
-    }
-
     fn nixl_push_prefill_response() -> Value {
         json!({
             "kv_transfer_params": {
@@ -7555,8 +7520,11 @@ mod tests {
             "http://decode:8000".to_string(),
             WorkerType::Decode,
         ));
-        router.worker_registry().register(prefill.clone());
-        seed_nixl(&router, prefill.as_ref());
+        router.runtime.maybe_cache_nixl_push_identity(
+            prefill.base_url(),
+            prefill.dp_rank(),
+            &nixl_push_prefill_response(),
+        );
 
         let (prefill_a, decode_a, _) = router
             .runtime
@@ -7583,52 +7551,6 @@ mod tests {
         assert!(transfer_id.as_str().is_some_and(|id| !id.is_empty()));
         assert_eq!(&decode_a["kv_transfer_params"]["transfer_id"], transfer_id);
         assert_ne!(&prefill_b["kv_transfer_params"]["transfer_id"], transfer_id);
-    }
-
-    #[tokio::test]
-    async fn nixl_push_cache_follows_the_registered_worker() {
-        for discovered in [false, true] {
-            let mut router = nixl_router().await;
-            router.runtime.use_discovery = discovered;
-            let replace = || {
-                if discovered {
-                    router.runtime.service_registry.register_service(
-                        "p:8000".into(),
-                        "zmq".into(),
-                        ServiceType::Prefill,
-                    );
-                    router
-                        .runtime
-                        .program_prefill_candidates()
-                        .unwrap()
-                        .pop()
-                        .unwrap()
-                        .1
-                } else {
-                    let worker = nixl_prefill_worker();
-                    router.worker_registry().register(worker.clone());
-                    worker
-                }
-            };
-            let cached =
-                |worker: &Arc<dyn Worker>| router.runtime.get_nixl_push_identity(worker.as_ref());
-            let old = replace();
-            seed_nixl(&router, old.as_ref());
-            assert!(cached(&old).is_some());
-            let current = replace();
-            assert!(cached(&current).is_none());
-            seed_nixl(&router, current.as_ref());
-            let mut late = nixl_push_prefill_response();
-            late["kv_transfer_params"]["remote_engine_id"] = json!("drained");
-            router
-                .runtime
-                .cache_nixl_push_identity(old.as_ref(), &late["kv_transfer_params"]);
-            assert!(cached(&old).is_none());
-            assert_eq!(
-                cached(&current).unwrap()["remote_engine_id"],
-                "prefill-engine"
-            );
-        }
     }
 
     #[tokio::test]
@@ -8250,10 +8172,21 @@ mod tests {
                     Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
                 let unrelated = crate::core::WorkerLoadGuard::new(decode.as_ref());
                 let router = test_vllm_pd_router().await;
-                router.worker_registry().register(prefill.clone());
                 if concurrent {
-                    seed_nixl(&router, prefill.as_ref());
+                    router.runtime.store_nixl_info(
+                        prefill.base_url(),
+                        None,
+                        json!({
+                            "transfer_mode": "push", "remote_engine_id": "test-prefill",
+                            "remote_host": "127.0.0.1", "remote_port": 1234,
+                        }),
+                    );
                 }
+                router
+                    .runtime
+                    .pd_router
+                    .worker_registry
+                    .register(prefill.clone());
                 router
                     .runtime
                     .pd_router
@@ -8383,8 +8316,19 @@ mod tests {
         let decode: Arc<dyn Worker> =
             Arc::new(BasicWorker::new(urls[1].clone(), WorkerType::Decode));
         let router = test_vllm_pd_router().await;
-        router.worker_registry().register(prefill.clone());
-        seed_nixl(&router, prefill.as_ref());
+        router.runtime.store_nixl_info(
+            prefill.base_url(),
+            None,
+            json!({
+                "transfer_mode": "push", "remote_engine_id": "test-prefill",
+                "remote_host": "127.0.0.1", "remote_port": 1234, "tp_size": 1,
+            }),
+        );
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .register(prefill.clone());
         router
             .runtime
             .pd_router

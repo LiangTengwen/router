@@ -250,6 +250,11 @@ impl PdProgramRuntime {
         let prefill_gates = Arc::new(Mutex::new(HashMap::<String, Arc<Semaphore>>::new()));
         let observer_gates = prefill_gates.clone();
         let prefill_limit = config.pd.max_prefill_requests_per_target;
+        let grpc = !discovery
+            && workers
+                .get_decode_workers()
+                .iter()
+                .any(|w| crate::backend::is_grpc_url(w.url()));
         let observer = tokio::spawn(async move {
             let mut interval = tokio::time::interval(observation_scheduler.metrics_interval());
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -263,13 +268,7 @@ impl PdProgramRuntime {
                     observation_scheduler.sync_targets(&pool, &targets);
                 }
                 let mut epoch = observation_scheduler.begin_observation(&targets);
-                if discovery {
-                    let mut owners = decode_registration_owners(&services, dp_size);
-                    epoch.guard_sources(|id| {
-                        let owner = owners.remove(id)?;
-                        Some(move || owner.strong_count() > 0)
-                    });
-                } else {
+                if grpc {
                     super::program_adapter::guard_registered_samples(
                         &mut epoch,
                         &workers,
@@ -669,13 +668,10 @@ pub(super) fn discovered_decode_instances(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String)> {
-    decode_instance_entries(
-        services.get_instance_snapshots(ServiceType::Decode),
-        configured_dp,
-    )
-    .into_iter()
-    .map(|(address, zmq, _)| (address, zmq))
-    .collect()
+    decode_instance_entries(services, configured_dp)
+        .into_iter()
+        .map(|(address, zmq, _)| (address, zmq))
+        .collect()
 }
 
 /// Build the decode worker bound by the scheduler, using the same rank
@@ -685,10 +681,9 @@ pub(super) fn discovered_decode_worker(
     configured_dp: usize,
     target_id: &str,
 ) -> Option<Arc<dyn Worker>> {
-    let (address, owner, size) =
-        decode_instance_entries(services.registrations(ServiceType::Decode), configured_dp)
-            .into_iter()
-            .find(|(url, _, _)| discovered_target(url).id == target_id)?;
+    let (address, _, size) = decode_instance_entries(services, configured_dp)
+        .into_iter()
+        .find(|(url, _, _)| discovered_target(url).id == target_id)?;
     let (base, rank) = dp_utils::parse_worker_url(&address);
     let url = if base.starts_with("http://") || base.starts_with("https://") {
         base.clone()
@@ -698,36 +693,25 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => {
-            Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery(owner))
-        }
+        Some(rank) => Arc::new(
+            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
+        ),
         None => Arc::new(
             BasicWorker::new(url, WorkerType::Decode)
                 .with_dp_size(size)
-                .with_discovery(owner),
+                .with_discovery_metrics(),
         ),
     })
 }
 
-/// The actual discovery registration, shared by its expanded DP ranks.
-pub(super) fn decode_registration_owners(
-    services: &ServiceRegistry,
-    configured_dp: usize,
-) -> HashMap<String, std::sync::Weak<[u8]>> {
-    decode_instance_entries(services.registrations(ServiceType::Decode), configured_dp)
-        .into_iter()
-        .map(|(address, owner, _)| (discovered_target(&address).id, owner))
-        .collect()
-}
-
 /// Registered decode endpoints expanded to one entry per schedulable DP rank,
 /// carrying the DP size the scheduler will bind against.
-fn decode_instance_entries<T: Clone>(
-    snapshots: Vec<(String, T, Option<usize>)>,
+fn decode_instance_entries(
+    services: &ServiceRegistry,
     configured_dp: usize,
-) -> Vec<(String, T, usize)> {
+) -> Vec<(String, String, usize)> {
     let mut entries = Vec::new();
-    for (address, zmq, reported_dp) in snapshots {
+    for (address, zmq, reported_dp) in services.get_instance_snapshots(ServiceType::Decode) {
         let size = decode_instance_size(reported_dp, configured_dp);
         let ranks = match dp_utils::expand_dp_ranks(&address, size) {
             Ok(ranks) => ranks,
