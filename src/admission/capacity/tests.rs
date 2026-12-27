@@ -33,11 +33,15 @@ fn target(rank: usize) -> ProgramTarget {
     }
 }
 
-fn queue_named<'a>(ledger: &'a Admission, name: &str, output: Option<usize>) -> WaitingTurn<'a> {
+fn enqueue(ledger: &Admission, id: ProgramIdentity, tokens: usize) -> WaitingTurn<'_> {
     ledger
-        .arrive(named_identity(name, output), 100.into(), None)
+        .arrive(id, tokens.into(), None)
         .register(None)
         .unwrap()
+}
+
+fn queue_named<'a>(ledger: &'a Admission, name: &str, output: Option<usize>) -> WaitingTurn<'a> {
+    enqueue(ledger, named_identity(name, output), 100)
 }
 
 fn claim(ledger: &Admission, turn: &WaitingTurn<'_>) -> Option<ProgramDispatch> {
@@ -73,10 +77,7 @@ fn retained_identity(name: &str, output: Option<usize>) -> ProgramIdentity {
 }
 
 fn run_owner(ledger: &Admission, tokens: usize) -> ProgramDispatch {
-    let turn = ledger
-        .arrive(owner(), tokens.into(), None)
-        .register(None)
-        .unwrap();
+    let turn = enqueue(ledger, owner(), tokens);
     dispatch_new(ledger, turn, "rank-0")
 }
 
@@ -379,10 +380,7 @@ fn removing_a_shared_rank_from_one_pool_wakes_the_other_pool() {
     let ledger = ledger();
     install(&ledger, "other");
     let _owner = run_owner(&ledger, 100);
-    let turn = ledger
-        .arrive(identity_in_pool("other", None, "other"), 100.into(), None)
-        .register(None)
-        .unwrap();
+    let turn = enqueue(&ledger, identity_in_pool("other", None, "other"), 100);
     assert!(turn.binding_task().unwrap().is_none());
     assert!(turn.handle().notified().now_or_never().is_none());
     replace_targets(&ledger, []);
@@ -416,10 +414,7 @@ fn independent_pool_snapshots_compete_only_at_physical_rank_commit() {
         let ledger = ledger();
         install(&ledger, "other");
         let first = retain(&ledger, None);
-        let other = ledger
-            .arrive(identity_in_pool("p", None, "other"), 100.into(), None)
-            .register(None)
-            .unwrap();
+        let other = enqueue(&ledger, identity_in_pool("p", None, "other"), 100);
         let a = first.binding_task().unwrap().unwrap();
         let b = other.binding_task().unwrap().unwrap();
         let (winner, loser) = if other_wins { (&b, &a) } else { (&a, &b) };
@@ -451,14 +446,7 @@ fn a_cold_head_in_a_disjoint_pool_preserves_mru_resume_order() {
     let holder = run("holder");
     let older = queue("older");
     let recent = queue("recent");
-    let _cold = ledger
-        .arrive(
-            identity_in_pool("cold", None, "other"),
-            ContextTokens::estimated(20_000),
-            None,
-        )
-        .register(None)
-        .unwrap();
+    let _cold = enqueue(&ledger, identity_in_pool("cold", None, "other"), 20_000);
 
     ledger.complete(&holder, true, true, Some(100), None);
     assert!(claim(&ledger, &older).is_none());
@@ -524,10 +512,7 @@ fn global_queue_yields_one_segment_only_when_a_new_head_can_use_the_seat() {
         )
         .unwrap()
         .unwrap();
-        let cold = ledger
-            .arrive(request, 100.into(), None)
-            .register(None)
-            .unwrap();
+        let cold = enqueue(&ledger, request, 100);
         ledger.complete(&dispatch, true, false, Some(100), None);
         assert_eq!(
             ledger.state.lock().decisions[dispatch.program()].last_pause_reason,
@@ -622,12 +607,7 @@ fn retained_decode_growth_checks_native_usage_and_reserve_before_replacing_the_s
             };
             observe(0);
             let first = run_owner(&ledger, 924);
-            let register = || {
-                ledger
-                    .arrive(owner_with_budget(Some(output)), prompt.into(), None)
-                    .register(None)
-                    .unwrap()
-            };
+            let register = || enqueue(&ledger, owner_with_budget(Some(output)), prompt);
             let turn = queued.then(register);
             ledger.complete(&first, true, false, Some(924), None);
             let turn = turn.unwrap_or_else(register);
@@ -675,12 +655,7 @@ fn retained_growth_replays_ordinary_admission_without_rebinding() {
             } else {
                 run_owner(&ledger, 100)
             };
-            let register = || {
-                ledger
-                    .arrive(owner_with_budget(Some(output)), prompt.into(), None)
-                    .register(None)
-                    .unwrap()
-            };
+            let register = || enqueue(&ledger, owner_with_budget(Some(output)), prompt);
             let turn = queued.then(register);
             if !live {
                 ledger.complete(&first, true, false, Some(100), None);
@@ -741,12 +716,7 @@ fn retained_growth_does_not_hold_the_last_seat_needed_by_a_peer() {
     let mut ledger = ledger();
     ledger.config.max_active_programs_per_target = 2;
     ledger.config.progress_ttl.low_watermark_ratio = 0.9;
-    let turn = |name: &str, prompt: usize| {
-        ledger
-            .arrive(retained_identity(name, None), prompt.into(), None)
-            .register(None)
-            .unwrap()
-    };
+    let turn = |name, prompt| enqueue(&ledger, retained_identity(name, None), prompt);
     for name in ["a", "b"] {
         let first = dispatch_new(&ledger, turn(name, 3_990), "rank-0");
         ledger.complete(&first, true, false, Some(3_990), None);
@@ -779,10 +749,7 @@ fn cancelling_a_prepaid_head_reclaims_only_its_own_reservation() {
         let first = dispatch_new(&ledger, queue_named(&ledger, "owner", None), "rank-0");
         ledger.complete(&first, true, false, Some(100), None);
         let peer = dispatch_new(&ledger, retain(&ledger, None), "rank-0");
-        let head = ledger
-            .arrive(owner_with_budget(Some(300)), 7000.into(), None)
-            .register(None)
-            .unwrap();
+        let head = enqueue(&ledger, owner_with_budget(Some(300)), 7000);
         let tail = queue_named(&ledger, "owner", None);
         ledger.complete(&peer, true, true, None, None);
         let usage = || ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
@@ -950,36 +917,27 @@ async fn shorter_return_wakes_cold_waiters_before_the_next_tick() {
 }
 
 #[test]
-fn a_later_budget_cannot_replace_the_head_or_bypass_the_next_capacity_check() {
-    for output in [None, Some(20)] {
+fn oversized_successor_keeps_its_own_budget_until_cancelled() {
+    for (output, queued) in [(None, true), (Some(20), true), (Some(12), false)] {
         let ledger = ledger();
         let head = retain(&ledger, output);
-        let tail = retain(&ledger, Some(20_000));
-        let dispatch = dispatch_new(&ledger, head, "rank-0");
-        assert!(claim(&ledger, &tail).is_none());
-        ledger.complete(&dispatch, true, false, Some(100), None);
-        assert!(claim(&ledger, &tail).is_none());
-        drop(tail);
+        let oversized = || retain(&ledger, Some(20_000));
+        let blocked = queued.then(oversized);
+        let first = dispatch_new(&ledger, head, "rank-0");
+        let blocked = blocked.unwrap_or_else(oversized);
+        assert!(claim(&ledger, &blocked).is_none());
+        let small = (!queued).then(|| retain(&ledger, Some(15)));
+        ledger.complete(&first, true, false, Some(100), None);
+        assert!(claim(&ledger, &blocked).is_none());
+        drop(blocked);
+        if let Some(small) = small {
+            ledger.tick();
+            let next = claim(&ledger, &small).unwrap();
+            assert_eq!(next.target_id, first.target_id);
+            ledger.complete(&small.finish(next), true, true, None, None);
+        }
         assert!(ledger.state.lock().runtime.request_pool_is_empty());
     }
-}
-
-#[test]
-fn completing_an_overlapping_turn_does_not_erase_the_waiters_output_budget() {
-    let ledger = ledger();
-    let first = retain(&ledger, Some(12));
-    let dispatch = dispatch_new(&ledger, first, "rank-0");
-    let blocked = retain(&ledger, Some(20_000));
-    assert!(claim(&ledger, &blocked).is_none());
-    let small = retain(&ledger, Some(15));
-    ledger.complete(&dispatch, true, false, Some(100), None);
-    assert!(claim(&ledger, &blocked).is_none());
-    drop(blocked);
-    ledger.tick();
-    let next = claim(&ledger, &small).unwrap();
-    let next = small.finish(next);
-    assert_eq!(next.target_id, dispatch.target_id);
-    ledger.complete(&next, true, true, None, None);
 }
 
 #[test]

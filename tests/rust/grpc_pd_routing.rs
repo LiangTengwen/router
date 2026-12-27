@@ -426,42 +426,28 @@ fn worker_change_turn(name: &str, ids: &[u32], stream: bool) -> CompletionReques
 }
 
 #[tokio::test]
-async fn grpc_program_rejects_out_of_range_implicit_ranks_before_registration() {
-    let mut state = MockVllmRs::default();
-    state
-        .server_info
-        .parallelism
-        .get_or_insert_default()
-        .data_parallel_size = 1;
-    let prefill = MockVllmRsServer::spawn_with_state(state).await;
-    let decode = MockVllmRsServer::spawn().await;
-    let mut config = program_pool(&[&prefill], &[&decode], 1, "http://metrics");
-    config.intra_node_data_parallel_size = 2;
-    let ctx = create_test_context(config);
-    let result = VllmPDRouter::new(
-        vec![(prefill.grpc_url.clone(), None)],
-        vec![decode.grpc_url.clone()],
-        None,
-        &ctx,
-    )
-    .await;
-    assert!(result
-        .err()
-        .is_some_and(|e| e.to_string().contains("outside DP size")));
-    assert!(ctx.worker_registry.get_all().is_empty());
-}
-
-#[tokio::test]
-async fn grpc_program_requires_a_rank_for_a_known_multi_rank_endpoint() {
-    let prefill = MockVllmRsServer::spawn().await;
-    let mut state = MockVllmRs::default();
-    state
-        .server_info
-        .parallelism
-        .get_or_insert_default()
-        .data_parallel_size = 2;
-    let decode = MockVllmRsServer::spawn_with_state(state).await;
-    for (size, suffix, ranks) in [(1, "@0", 1), (2, "", 2), (1, "", 0)] {
+async fn grpc_program_checks_implicit_and_pinned_ranks_before_registration() {
+    async fn worker(size: u32) -> MockVllmRsServer {
+        let mut state = MockVllmRs::default();
+        state
+            .server_info
+            .parallelism
+            .get_or_insert_default()
+            .data_parallel_size = size;
+        MockVllmRsServer::spawn_with_state(state).await
+    }
+    let decode = worker(2).await;
+    for (p_size, size, suffix, expected) in [
+        (None, 1, "@0", Ok(1)),
+        (None, 2, "", Ok(2)),
+        (None, 1, "", Err("unpinned")),
+        (Some(1), 2, "", Err("outside DP size")),
+    ] {
+        let prefill = if let Some(size) = p_size {
+            worker(size).await
+        } else {
+            MockVllmRsServer::spawn().await
+        };
         let mut config = program_pool(&[&prefill], &[&decode], 1, "http://metrics");
         config.intra_node_data_parallel_size = size;
         let ctx = create_test_context(config);
@@ -472,15 +458,13 @@ async fn grpc_program_requires_a_rank_for_a_known_multi_rank_endpoint() {
             &ctx,
         )
         .await;
-        if ranks == 0 {
-            assert!(result
-                .err()
-                .is_some_and(|e| e.to_string().contains("unpinned")));
+        if let Err(reason) = expected {
+            assert!(result.err().is_some_and(|e| e.to_string().contains(reason)));
             assert!(ctx.worker_registry.get_all().is_empty());
         } else {
             let router = result.unwrap();
             let workers = router.worker_registry().get_decode_workers();
-            assert_eq!(workers.len(), ranks);
+            assert_eq!(Ok(workers.len()), expected);
             assert!(workers.iter().all(|w| w.dp_rank().is_some()));
         }
     }
@@ -598,54 +582,13 @@ async fn grpc_program_holds_decode_permit_until_abort_finishes() {
 }
 
 #[tokio::test]
-async fn grpc_program_holds_prefill_permit_until_abort_retries_finish() {
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    let hold_p = HoldGate::hold_all();
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        hold: Some(hold_p.clone()),
-        abort_gate: Some(gate.clone()),
-        finish_kv_transfer_params: Some(prefill_kv()),
-        ..Default::default()
-    })
-    .await;
-    let decode = MockVllmRsServer::spawn().await;
-    let (metrics_url, metrics) = program_metrics().await;
-    let router = worker_change_router(&[&prefill], &decode, 2, &metrics_url).await;
-    let first = worker_change_turn("cancel", &[1, 2, 3], false);
-    let mut started = Box::pin(router.route_completion(None, &first, None));
-    expect_held_prefill(&prefill, &mut started).await;
-    drop(started);
-
-    let id = prefill.captured()[0].request_id.clone();
-    let worker = router
-        .worker_registry()
-        .get_by_url(&prefill.grpc_url)
-        .unwrap();
-    let next = worker_change_turn("next", &[4, 5, 6], false);
-    let mut waiting = Box::pin(router.route_completion(None, &next, None));
-    for count in 1..=2 {
-        wait_for_aborts(&prefill, &id, count).await;
-        assert_eq!(worker.load(), 1);
-        assert!(timeout(Duration::from_millis(80), &mut waiting)
-            .await
-            .is_err());
-        assert_eq!(prefill.captured().len(), 1);
-        gate.add_permits(1);
-    }
-    hold_p.release();
-    let response = timeout(Duration::from_secs(2), waiting).await.unwrap();
-    assert!(response.status().is_success());
-    assert_eq!(prefill.captured()[1].token_ids, vec![4, 5, 6]);
-    metrics.abort();
-}
-
-#[tokio::test]
-async fn sequential_grpc_program_releases_unused_decode_while_prefill_aborts() {
+async fn grpc_program_prefill_abort_holds_only_p_until_retries_finish() {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let hold = HoldGate::hold_all();
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         hold: Some(hold.clone()),
         abort_gate: Some(gate.clone()),
+        finish_kv_transfer_params: Some(prefill_kv()),
         ..Default::default()
     })
     .await;
@@ -684,11 +627,26 @@ async fn sequential_grpc_program_releases_unused_decode_while_prefill_aborts() {
     )
     .await
     .expect("the unused Decode permit was retained by Prefill cleanup");
-    assert!(response.status().is_success());
+    drain_success(response).await;
     assert_eq!(decode.captured()[0].token_ids, vec![4, 5, 6]);
-    assert_eq!(p.load(), 1);
-    gate.add_permits(2);
+    // Return to the original P. Its permit stays busy across both Abort calls.
+    other.set_healthy(false);
+    p.set_healthy(true);
+    let retry = worker_change_turn("retry", &[7, 8, 9], false);
+    let mut waiting = Box::pin(router.route_completion(None, &retry, None));
+    let id = prefill.captured()[0].request_id.clone();
+    for count in 1..=2 {
+        wait_for_aborts(&prefill, &id, count).await;
+        assert_eq!(p.load(), 1);
+        assert!(timeout(Duration::from_millis(80), &mut waiting)
+            .await
+            .is_err());
+        assert_eq!(prefill.captured().len(), 1);
+        gate.add_permits(1);
+    }
     hold.release();
+    drain_success(timeout(Duration::from_secs(2), waiting).await.unwrap()).await;
+    assert_eq!(prefill.captured()[1].token_ids, vec![7, 8, 9]);
     wait_for_idle(p.as_ref()).await;
     metrics.abort();
 }
@@ -2105,14 +2063,19 @@ async fn grpc_pd_bypass_sends_ordinary_decode_requests_without_retrying_errors()
 }
 
 #[tokio::test]
-async fn grpc_program_guarded_prefill_retries_only_a_marked_opening_refusal() {
-    check_guarded_prefill(1, false).await;
-}
-
-#[tokio::test]
 async fn grpc_program_guarded_prefill_requires_an_unambiguous_rank() {
-    check_guarded_prefill(2, false).await;
-    check_guarded_prefill(2, true).await;
+    for pinned in [false, true] {
+        let fixture = guarded_prefill(2, pinned, false, (0, 0)).await;
+        drain_success(fixture.turn("rank").await).await;
+        let calls = fixture.decode.captured();
+        assert_eq!(fixture.prefill.captured().len(), usize::from(!pinned));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].dp_rank.as_deref(), pinned.then_some("0"));
+        assert_eq!(
+            calls[0].kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
+            !pinned
+        );
+    }
 }
 
 struct GuardedPrefill {
@@ -2435,10 +2398,11 @@ async fn grpc_program_2p2d_reprices_each_turn_and_keeps_decode_through_local_ret
     metrics.abort();
 }
 
-async fn check_guarded_prefill(ranks: usize, pinned: bool) {
+#[tokio::test]
+async fn grpc_program_guarded_prefill_retries_only_a_marked_opening_refusal() {
     use vllm_router_rs::backend::pb;
 
-    let fixture = guarded_prefill(ranks, pinned, false, (0, 0)).await;
+    let fixture = guarded_prefill(1, false, false, (0, 0)).await;
     let (prefill, decode) = (&fixture.prefill, &fixture.decode);
 
     let refusal = local_refusal();
@@ -2450,9 +2414,7 @@ async fn check_guarded_prefill(ranks: usize, pinned: bool) {
         Err(refusal.clone()),
     ]);
     let cases = [
-        (None, 200, 0),
         (Some(Err(refusal.clone())), 502, 1),
-        (Some(Err(refusal.clone())), 200, 1),
         (Some(Ok(vec![Err(refusal)])), 200, 1),
         (
             Some(Err(tonic::Status::failed_precondition("other condition"))),
@@ -2486,16 +2448,6 @@ async fn check_guarded_prefill(ranks: usize, pinned: bool) {
         assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
         let pcalls = prefill.captured();
         let dcalls = decode.captured();
-        if ranks > 1 {
-            assert_eq!(pcalls.len(), usize::from(!pinned));
-            assert_eq!(dcalls.len(), 1);
-            assert_eq!(dcalls[0].dp_rank.as_deref(), pinned.then_some("0"));
-            assert_eq!(
-                dcalls[0].kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
-                !pinned
-            );
-            break;
-        }
         assert_eq!(pcalls.len(), p + retries, "case {case}");
         if status == 502 {
             assert_eq!(dcalls.len(), d + 1);

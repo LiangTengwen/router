@@ -1355,26 +1355,27 @@ mod tests {
         assert!(ConfigValidator::validate_program_scheduling(&config).is_ok());
     }
 
+    fn assert_invalid_program(config: &RouterConfig, reason: &str) {
+        let err = ConfigValidator::validate(config).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+
     #[test]
     fn queued_prefill_defaults_off_and_requires_a_positive_weight() {
-        let defaults = ProgramSchedulingConfig::default();
-        assert!(!defaults.pd.reserve_prefill_work);
-        assert_eq!(defaults.pd.prefill_recompute_weight, 1);
-        let mut config = grpc_program_config();
-        let pd = &mut config.program_scheduling.as_mut().unwrap().pd;
-        pd.reserve_prefill_work = true;
-        pd.prefill_recompute_weight = 8;
-        ConfigValidator::validate(&config).unwrap();
-        config
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .pd
-            .prefill_recompute_weight = 0;
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("prefill_recompute_weight"));
+        let defaults = ProgramSchedulingConfig::default().pd;
+        assert!(!defaults.reserve_prefill_work);
+        assert_eq!(defaults.prefill_recompute_weight, 1);
+        for weight in [8, 0] {
+            let mut config = grpc_program_config();
+            let pd = &mut config.program_scheduling.as_mut().unwrap().pd;
+            pd.reserve_prefill_work = true;
+            pd.prefill_recompute_weight = weight;
+            if weight == 0 {
+                assert_invalid_program(&config, "prefill_recompute_weight");
+            } else {
+                ConfigValidator::validate(&config).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -2013,20 +2014,14 @@ mod tests {
             }))
             .unwrap(),
         );
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("kv_aware Program binding"));
+        assert_invalid_program(&config, "kv_aware Program binding");
         config.policy = pd_config_with_static_kv_sources().policy;
         ConfigValidator::validate(&config).unwrap();
         let mut http = config.clone();
         http.mode = RoutingMode::Regular {
             worker_urls: vec!["http://worker:8000".into()],
         };
-        assert!(ConfigValidator::validate(&http)
-            .unwrap_err()
-            .to_string()
-            .contains("gRPC workers"));
+        assert_invalid_program(&http, "gRPC workers");
 
         // K8s registers HTTP endpoints even if the initial pool is empty.
         http.mode = RoutingMode::Regular {
@@ -2037,16 +2032,10 @@ mod tests {
             selector: [("role".into(), "regular".into())].into(),
             ..Default::default()
         });
-        assert!(ConfigValidator::validate(&http)
-            .unwrap_err()
-            .to_string()
-            .contains("gRPC workers"));
+        assert_invalid_program(&http, "gRPC workers");
 
         config.enable_igw = true;
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("require static P/D"));
+        assert_invalid_program(&config, "require static P/D");
         config.program_scheduling = Some(ProgramSchedulingConfig::default());
         ConfigValidator::validate(&config).unwrap();
     }
@@ -2089,14 +2078,12 @@ mod tests {
             };
             *prefill_policy = p;
             *decode_policy = d;
-            let err = ConfigValidator::validate(&invalid).unwrap_err();
-            assert!(err.to_string().contains("kv_aware"), "{err}");
+            assert_invalid_program(&invalid, "kv_aware");
         }
         let program = config.program_scheduling.as_mut().unwrap();
         program.binding_strategy = ProgramBindingStrategy::ConsistentHash;
         program.capacity_first_binding = false;
-        let err = ConfigValidator::validate(&config).unwrap_err();
-        assert!(err.to_string().contains("capacity_first_binding"), "{err}");
+        assert_invalid_program(&config, "capacity_first_binding");
         config.mode = pd_config_with_static_kv_sources().mode;
         ConfigValidator::validate(&config).unwrap();
         config
@@ -2105,78 +2092,53 @@ mod tests {
             .unwrap()
             .pd
             .reserve_prefill_work = true;
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("gRPC P/D"));
+        assert_invalid_program(&config, "gRPC P/D");
     }
 
     #[test]
     fn test_grpc_pd_program_scheduling_allows_local_kv_only() {
         let mut grpc = grpc_program_config();
-        let mut invalid = grpc.clone();
-        invalid
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .metrics_base_urls
-            .clear();
-        let err = ConfigValidator::validate(&invalid).unwrap_err();
-        assert!(err.to_string().contains("metrics_base_urls"), "{err}");
-        let mut invalid = grpc.clone();
-        invalid.kv_connector = KvConnector::Mooncake;
-        let err = ConfigValidator::validate(&invalid).unwrap_err();
-        assert!(err.to_string().contains("NIXL pull"), "{err}");
-
-        let mut invalid = grpc.clone();
-        invalid
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .metrics_base_urls
-            .insert("grpc://d:50052".into(), "grpc://d:50052".into());
-        let err = ConfigValidator::validate(&invalid).unwrap_err();
-        assert!(err.to_string().contains("HTTP(S)"), "{err}");
         grpc.connection_mode = ConnectionMode::Grpc;
         ConfigValidator::validate(&grpc).unwrap();
+        let mut invalid = grpc.clone();
+        invalid.kv_connector = KvConnector::Mooncake;
+        assert_invalid_program(&invalid, "NIXL pull");
+        for (url, reason) in [
+            (None, "metrics_base_urls"),
+            (Some("grpc://d:50052"), "HTTP(S)"),
+        ] {
+            let mut invalid = grpc.clone();
+            let urls = &mut invalid
+                .program_scheduling
+                .as_mut()
+                .unwrap()
+                .metrics_base_urls;
+            urls.remove("grpc://d:50052");
+            if let Some(url) = url {
+                urls.insert("grpc://d:50052".into(), url.into());
+            }
+            assert_invalid_program(&invalid, reason);
+        }
         grpc.program_scheduling.as_mut().unwrap().pd.warm_remote = true;
-        let err = ConfigValidator::validate(&grpc).unwrap_err();
-        assert!(err.to_string().contains("require HTTP"), "{err}");
+        assert_invalid_program(&grpc, "require HTTP");
     }
 
     #[test]
     fn guarded_grpc_program_rejects_a_manual_decode_event_source() {
-        let d = "grpc://d:50052";
         let mut config = grpc_program_config();
+        let source = pd_config_with_static_kv_sources()
+            .pd_kv_event_sources
+            .into_values()
+            .next()
+            .unwrap();
         config
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .pd
-            .guarded_local_prefill = true;
+            .pd_kv_event_sources
+            .insert("grpc://d:50052".into(), source);
         ConfigValidator::validate(&config).unwrap();
-        config.pd_kv_event_sources.insert(
-            d.into(),
-            PdKvEventSources {
-                endpoints: vec!["tcp://d:5557".into()],
-                replay_endpoints: None,
-                block_size: 16,
-                model: None,
-                hybrid: None,
-            },
-        );
-        let err = ConfigValidator::validate(&config).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("worker-discovered Decode KV sources"),
-            "{err}"
-        );
-        config
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .pd
-            .guarded_local_prefill = false;
+        let program = config.program_scheduling.as_mut().unwrap();
+        program.pd.guarded_local_prefill = true;
+        assert_invalid_program(&config, "worker-discovered Decode KV sources");
+        config.pd_kv_event_sources.clear();
         ConfigValidator::validate(&config).unwrap();
     }
 
