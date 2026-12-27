@@ -6,7 +6,7 @@ use super::pd_types::{
     Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager, PdPrefillInput,
     PdRequestContext,
 };
-use crate::backend::preprocess::{prepare_worker_token_inputs, HttpTokenInput};
+use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
 use crate::config::ProgramSchedulingConfig;
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
@@ -238,19 +238,26 @@ impl PdRouterBase {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<HttpTokenInput, &'static str>> {
-        prepare_worker_token_inputs(
-            &self.client,
-            Some(&self.worker_registry),
-            workers,
-            request,
-            route,
-            headers,
-            self.api_key.as_deref(),
-            self.prefix_preparation_timeout,
-            false,
-            router_prompts,
-        )
-        .await
+        let bases = workers
+            .iter()
+            .map(|worker| worker.base_url().to_owned())
+            .collect::<Vec<_>>();
+        match router_prompts {
+            Some(prompts) => router_token_inputs(bases, request, prompts),
+            None => {
+                prepare_http_token_inputs(
+                    &self.client,
+                    bases,
+                    request,
+                    route,
+                    headers,
+                    self.api_key.as_deref(),
+                    self.prefix_preparation_timeout,
+                    false,
+                )
+                .await
+            }
+        }
     }
 
     /// Whether the shared KV state is needed at all: it exists for whichever

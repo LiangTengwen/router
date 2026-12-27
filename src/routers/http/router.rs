@@ -3010,7 +3010,6 @@ impl RouterTrait for Router {
             Some(
                 prepare_http_kv_inputs(
                     &self.client,
-                    &self.worker_registry,
                     &workers,
                     headers,
                     &body,

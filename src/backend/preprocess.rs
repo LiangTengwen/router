@@ -1,7 +1,7 @@
 //! HTTP input preparation and gRPC chat rendering/tokenization.
 //! Loaded models share optional L0 (exact) and L1 (prefix) encoding caches.
 
-use crate::core::{Worker, WorkerRegistry};
+use crate::core::Worker;
 use crate::kv_index::request_hash::ImagePrefix;
 use crate::metrics::RouterMetrics;
 use crate::policies::WorkerTokenInputs;
@@ -401,7 +401,7 @@ pub(crate) fn router_cache_identity(body: &serde_json::Value) -> Result<(), &'st
 
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
-fn router_token_inputs(
+pub(crate) fn router_token_inputs(
     urls: impl IntoIterator<Item = String>,
     body: &serde_json::Value,
     prompts: &Arc<[Vec<u32>]>,
@@ -415,10 +415,9 @@ fn router_token_inputs(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prepare_http_token_inputs(
+pub(crate) async fn prepare_http_token_inputs(
     client: &Client,
     mut urls: Vec<String>,
-    is_current: &(dyn Fn(&str) -> bool + Sync),
     body: &serde_json::Value,
     route: &str,
     headers: Option<&HeaderMap>,
@@ -495,7 +494,6 @@ async fn prepare_http_token_inputs(
                         headers,
                         api_key,
                         deadline,
-                        is_current,
                     )
                     .await
                     {
@@ -510,7 +508,7 @@ async fn prepare_http_token_inputs(
                                 .as_ref()
                                 .ok_or("render_unavailable")?;
                             let prompts = http_tokenize_prompts(
-                                client, &url, requests, headers, api_key, deadline, is_current,
+                                client, &url, requests, headers, api_key, deadline,
                             )
                             .await?;
                             (Arc::from(prompts), "tokenize", None)
@@ -561,7 +559,6 @@ async fn http_tokenize_prompts(
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
     deadline: tokio::time::Instant,
-    is_current: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<Vec<Vec<u32>>, &'static str> {
     let mut prompts = Vec::with_capacity(requests.len());
     for request in requests {
@@ -573,7 +570,6 @@ async fn http_tokenize_prompts(
             headers,
             api_key,
             deadline,
-            is_current,
         )
         .await?;
         let ids = dense_token_ids(&tokenized["tokens"])?;
@@ -589,7 +585,6 @@ async fn http_tokenize_prompts(
     Ok(prompts)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn http_input_json(
     client: &reqwest::Client,
     base: &str,
@@ -598,7 +593,6 @@ async fn http_input_json(
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
     deadline: tokio::time::Instant,
-    is_current: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<serde_json::Value, &'static str> {
     let mut request = client
         .post(format!("{}{path}", base.trim_end_matches('/')))
@@ -607,10 +601,6 @@ async fn http_input_json(
         request = request.bearer_auth(key);
     } else if let Some(value) = headers.and_then(|headers| headers.get("authorization")) {
         request = request.header("authorization", value);
-    }
-    // The URL can change owners while queued or between fallback requests.
-    if !is_current(base) {
-        return Err("preparation_unavailable");
     }
     // `.json(body)` serializes synchronously, so read the clock only after the
     // request is built; a large body must not start a probe past the deadline.
@@ -900,55 +890,9 @@ pub(crate) fn prepare_completion_direct_inputs(
     )
 }
 
-/// Keep the registrations used to select each base through render and every fallback.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn prepare_worker_token_inputs(
-    client: &Client,
-    registry: Option<&WorkerRegistry>,
-    workers: &[Arc<dyn Worker>],
-    body: &serde_json::Value,
-    route: &str,
-    headers: Option<&HeaderMap>,
-    api_key: Option<&str>,
-    budget: Duration,
-    render_images: bool,
-    prompts: Option<&Arc<[Vec<u32>]>>,
-) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
-    if let Some(prompts) = prompts {
-        let bases = workers.iter().map(|w| w.base_url().to_owned());
-        return router_token_inputs(bases, body, prompts);
-    }
-    let mut origins = std::collections::HashMap::<_, Vec<_>>::new();
-    for worker in workers {
-        origins.entry(worker.base_url()).or_default().push(worker);
-    }
-    prepare_http_token_inputs(
-        client,
-        origins.keys().map(|url| (*url).to_owned()).collect(),
-        &|base| {
-            origins.get(base).is_some_and(|ranks| {
-                ranks.iter().all(|w| {
-                    match w.load_state().and_then(|s| s.discovery_owner.as_ref()) {
-                        Some(owner) => owner.strong_count() != 0,
-                        None => registry.is_none_or(|r| r.is_current(w)),
-                    }
-                })
-            })
-        },
-        body,
-        route,
-        headers,
-        api_key,
-        budget,
-        render_images,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_kv_inputs(
     client: &Client,
-    registry: &WorkerRegistry,
     workers: &[Arc<dyn Worker>],
     headers: Option<&HeaderMap>,
     body: &serde_json::Value,
@@ -957,17 +901,19 @@ pub(crate) async fn prepare_http_kv_inputs(
     budget: Duration,
     render_images: bool,
 ) -> WorkerTokenInputs {
-    let results = prepare_worker_token_inputs(
+    let urls = workers
+        .iter()
+        .map(|worker| worker.base_url().to_owned())
+        .collect();
+    let results = prepare_http_token_inputs(
         client,
-        Some(registry),
-        workers,
+        urls,
         body,
         route,
         headers,
         api_key,
         budget,
         render_images,
-        None,
     )
     .await;
     let mut inputs = WorkerTokenInputs::new();
@@ -1688,7 +1634,6 @@ mod tests {
         let results = prepare_http_token_inputs(
             &reqwest::Client::new(),
             vec![good.clone(), bad.clone()],
-            &|_| true,
             &body,
             "/v1/chat/completions",
             None,
@@ -1737,7 +1682,6 @@ mod tests {
         let results = prepare_http_token_inputs(
             &client,
             vec![fast.clone(), slow.clone(), closed.clone()],
-            &|_| true,
             &body,
             "/v1/completions",
             None,
@@ -1800,7 +1744,6 @@ mod tests {
         let preparation = prepare_http_token_inputs(
             &client,
             urls.clone(),
-            &|_| true,
             &body,
             "/v1/completions",
             None,
@@ -1866,14 +1809,12 @@ mod tests {
 
         // No time left: the fallback reports a timeout without contacting the worker.
         let spent = tokio::time::Instant::now();
-        let result =
-            http_tokenize_prompts(&client, &url, &requests, None, None, spent, &|_| true).await;
+        let result = http_tokenize_prompts(&client, &url, &requests, None, None, spent).await;
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let preparation =
-            http_tokenize_prompts(&client, &url, &requests, None, None, deadline, &|_| true);
+        let preparation = http_tokenize_prompts(&client, &url, &requests, None, None, deadline);
         tokio::pin!(preparation);
         tokio::select! {
             () = second_prompt.notified() => {},
@@ -1956,7 +1897,6 @@ mod tests {
             None,
             None,
             deadline,
-            &|_| true,
         )
         .await;
         assert_eq!(result.err(), Some("preparation_timeout"));
