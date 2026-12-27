@@ -133,7 +133,7 @@ dropping a response stream can release its permit while the worker's abort
 is still in progress. Set
 `pd.max_decode_requests_per_target` to cap execution requests on each D
 rank before they reach P. Set `pd.decode_priority_max_wait_seconds` to enable
-Decode cost ordering. Age includes time spent waiting for admission.
+Decode cost ordering. Age starts when a request queues for a Decode permit.
 Once an eligible request reaches that age, the gate
 gives precedence to the oldest eligible request. Decode and Prefill waits
 share the deadline measured from the request's original arrival, including

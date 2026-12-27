@@ -133,7 +133,6 @@ impl RequestGates {
         &self,
         target: &str,
         cost: Cost,
-        origin: Option<Instant>,
         remaining: Duration,
     ) -> Result<Permit, ScheduleError> {
         if remaining.is_zero() {
@@ -168,7 +167,7 @@ impl RequestGates {
             state.waiting.push(Waiting {
                 ticket,
                 cost,
-                since: origin.unwrap_or_else(Instant::now),
+                since: Instant::now(),
                 ready,
             });
             (ticket, receiver)
@@ -203,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn replacing_a_bare_endpoint_keeps_its_live_rank_zero_permit() {
         let gates = RequestGates::new(1, 0);
-        let acquire = |target| gates.acquire(target, cost(1, 1), None, WAIT);
+        let acquire = |target| gates.acquire(target, cost(1, 1), WAIT);
         let held = acquire("http://decode:80/").await.unwrap();
         let mut replacement = Box::pin(acquire("http://decode@0"));
         assert!(poll!(&mut replacement).is_pending());
@@ -215,7 +214,7 @@ mod tests {
     #[tokio::test]
     async fn rank_limits_cancel_before_and_after_handoff() {
         let gates = RequestGates::new(1, 0);
-        let acquire = |target| gates.acquire(target, cost(1, 1), None, WAIT);
+        let acquire = |target| gates.acquire(target, cost(1, 1), WAIT);
         let first = acquire("D0").await.unwrap();
         let mut cancelled = Box::pin(acquire("D0"));
         let mut granted = Box::pin(acquire("D0"));
@@ -236,13 +235,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fifo_priority_and_long_wait_protection_are_distinct() {
-        for (age, old, second_wins) in [(0, false, false), (30, false, true), (30, true, false)] {
+    async fn fifo_and_cost_priority_are_distinct() {
+        for (age, second_wins) in [(0, false), (30, true)] {
             let gates = RequestGates::new(1, age);
-            let first = gates.acquire("D", cost(1, 1), None, WAIT).await.unwrap();
-            let since = old.then(|| Instant::now() - Duration::from_secs(31));
-            let mut a = Box::pin(gates.acquire("D", cost(8193, 9000), since, WAIT));
-            let mut b = Box::pin(gates.acquire("D", cost(8192, 100_000), None, WAIT));
+            let first = gates.acquire("D", cost(1, 1), WAIT).await.unwrap();
+            let mut a = Box::pin(gates.acquire("D", cost(8193, 9000), WAIT));
+            let mut b = Box::pin(gates.acquire("D", cost(8192, 100_000), WAIT));
             assert!(poll!(&mut a).is_pending());
             assert!(poll!(&mut b).is_pending());
             drop(first);
@@ -292,7 +290,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expired_grant_is_relayed_even_if_both_futures_are_ready() {
         let gates = RequestGates::new(1, 0);
-        let acquire = || gates.acquire("D", cost(1, 1), None, WAIT);
+        let acquire = || gates.acquire("D", cost(1, 1), WAIT);
         let first = acquire().await.unwrap();
         let mut late = Box::pin(acquire());
         assert!(poll!(&mut late).is_pending());
@@ -307,7 +305,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn timeout_removes_waiter_without_granting_an_extra_slot() {
         let gates = RequestGates::new(1, 10);
-        let acquire = || gates.acquire("D", cost(1, 1), None, WAIT);
+        let acquire = || gates.acquire("D", cost(1, 1), WAIT);
         let first = acquire().await.unwrap();
         assert!(matches!(acquire().await, Err(ScheduleError::QueueTimeout)));
         assert!(poll!(Box::pin(acquire())).is_pending());
