@@ -295,7 +295,7 @@ pub struct PdProgramSchedulingConfig {
     /// Apply the configured prefill bypass policy to static gRPC Program turns
     /// when the Decode worker advertises the local-prefill guard.
     pub guarded_local_prefill: bool,
-    /// Make queued Program P work visible to both Native and Program selection.
+    /// Include queued work only when ranking Prefill for a Program.
     pub reserve_prefill_work: bool,
     /// Ranking multiplier only. The ledger always charges actual token estimates.
     pub prefill_recompute_weight: u32,

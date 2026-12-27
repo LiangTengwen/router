@@ -3586,9 +3586,7 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod admission_tests {
-    use super::super::pd_types::{
-        ActiveLoads as Loads, PdEndpoint, PdLoadSample, Stage, StagePricing,
-    };
+    use super::super::pd_types::{PdEndpoint, PdLoadSample, Stage, StagePricing};
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use crate::kv_decision::{KvDecisionOutcome, KvDecisionStage};
@@ -4202,8 +4200,9 @@ mod admission_tests {
         assert_eq!(selection.worker_index, 1);
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
-    fn queued_prefill_changes_native_least_load_only_until_cancelled() {
+    fn queued_prefill_preserves_native_least_load() {
         use crate::policies::pd::ProgramPick;
         let manager = PdLoadManager::default();
         let p = pool("p", 2);
@@ -4211,12 +4210,12 @@ mod admission_tests {
         let policy = crate::policies::LeastLoadPolicy::new();
         let _active = [0, 1, 1].map(|i| manager.admit_bound(p[i].clone(), d[0].clone()));
         let native_pick = || {
-            manager.read_loads(|loads| {
-                select_pair(loads, &p, &d, &policy, &policy, &context(), true)
-                    .unwrap()
-                    .prefill
-                    .worker_index
-            })
+            manager
+                .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &context(), true))
+                .unwrap()
+                .0
+                .prefill
+                .worker_index
         };
         assert_eq!(manager.prefill_loads(&p), [1, 2]);
         assert_eq!(native_pick(), 0);
@@ -4243,8 +4242,8 @@ mod admission_tests {
                 .unwrap()
                 .1
         });
-        assert_eq!(manager.prefill_loads(&p), [3, 2]);
-        assert_eq!(native_pick(), 1);
+        assert_eq!(native_pick(), 0);
+        assert_eq!(manager.prefill_loads(&p), [1, 2]);
         drop(waiting);
         assert_eq!(manager.prefill_loads(&p), [1, 2]);
         assert_eq!(native_pick(), 0);

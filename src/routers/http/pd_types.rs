@@ -184,16 +184,10 @@ impl PdLoadSample {
 }
 
 mod queue;
-pub(super) use queue::{Loads, QueuedPrefill};
-pub(super) type ActiveLoads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+pub(super) use queue::{ProgramLoads, QueuedPrefill};
+pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
 
-impl Loads {
-    pub(super) fn get(&self, key: &(Stage, PdEndpoint)) -> Option<&PdLoadSample> {
-        self.active.get(key)
-    }
-}
-
-impl PdReadLoad for ActiveLoads {
+impl PdReadLoad for Loads {
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
         self.keys().map(|(stage, endpoint)| (*stage, endpoint))
     }
@@ -231,12 +225,16 @@ pub(super) struct ProgramWork {
 
 #[derive(Debug, Default)]
 pub struct PdLoadManager {
-    loads: Arc<Mutex<Loads>>,
+    loads: Arc<Mutex<ProgramLoads>>,
 }
 
 impl PdLoadManager {
-    pub(super) fn read_loads<T>(&self, read: impl FnOnce(&Loads) -> T) -> T {
+    pub(super) fn read_program_loads<T>(&self, read: impl FnOnce(&ProgramLoads) -> T) -> T {
         read(&self.loads.lock())
+    }
+
+    pub(super) fn read_loads<T>(&self, read: impl FnOnce(&Loads) -> T) -> T {
+        read(&self.loads.lock().active)
     }
 
     pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
@@ -245,6 +243,7 @@ impl PdLoadManager {
             .iter()
             .map(|worker| {
                 loads
+                    .active
                     .sample(Stage::Prefill, &PdEndpoint::for_worker(worker.as_ref()))
                     .requests
             })
@@ -253,7 +252,7 @@ impl PdLoadManager {
 
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(super) fn snapshot(&self) -> ActiveLoads {
+    pub(super) fn snapshot(&self) -> Loads {
         self.loads.lock().active.clone()
     }
 
@@ -284,7 +283,7 @@ impl PdLoadManager {
         reserve_decode: bool,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        let (selection, prediction) = select(&loads)?;
+        let (selection, prediction) = select(&loads.active)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
@@ -371,7 +370,7 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
-        let (decision, receipt) = select(&loads)?;
+        let (decision, receipt) = select(&loads.active)?;
         let d = loads
             .active
             .entry((Stage::Decode, decision.endpoint.clone()))
@@ -456,7 +455,7 @@ impl PdLoadManager {
         let guard;
         let prefill_tokens = {
             let mut loads = self.loads.lock();
-            guard = validate(&loads, &mut work.missing_tokens)?;
+            guard = validate(&loads.active, &mut work.missing_tokens)?;
             let prefill_tokens = if local_append {
                 None
             } else {
@@ -546,7 +545,7 @@ struct AttemptState {
 struct AttemptInner {
     observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
-    loads: Arc<Mutex<Loads>>,
+    loads: Arc<Mutex<ProgramLoads>>,
     prefill: PdEndpoint,
     prefill_trace: Option<KvDecisionTrace>,
     /// Prompt length this attempt will hold on a Decode engine, counted once per request:
@@ -832,7 +831,7 @@ impl PdAttempt {
         state.prefill
             && matches!(state.decode, DecodeState::Pending | DecodeState::Unbound)
             && state.decode_endpoint.as_ref() == reserved
-            && check(&self.0.loads.lock())
+            && check(&self.0.loads.lock().active)
     }
 
     pub(super) fn activate_local_fallback(&self) -> bool {

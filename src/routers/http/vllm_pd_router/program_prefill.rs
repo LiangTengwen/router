@@ -4,7 +4,7 @@ use super::{pd_program_adapter, PdRuntime, ProgramPrefillCandidate};
 use crate::core::Worker;
 use crate::policies::{kv_aware_ops, pd};
 use crate::program_core::ProgramRef;
-use crate::routers::http::pd_types::{Loads, ProgramWork, QueuedPrefill};
+use crate::routers::http::pd_types::{ProgramLoads, ProgramWork, QueuedPrefill};
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::sync::Arc;
@@ -65,7 +65,7 @@ impl PdRuntime {
             recompute_weight: runtime.prefill_recompute_weight,
         };
         let mut validated = None;
-        let select = |loads: &Loads| {
+        let select = |loads: &ProgramLoads| {
             validated = prices.as_ref().map(|prices| prices.validate(&workers));
             input.select(policy.as_ref(), loads, validated.as_ref())
         };
@@ -75,7 +75,7 @@ impl PdRuntime {
                 ledger.reserve_prefill(&workers, &self.pd_router.worker_registry, select)?;
             (pick, Some(lease))
         } else {
-            (ledger.read_loads(select)?, None)
+            (ledger.read_program_loads(select)?, None)
         };
         let (id, worker) = candidates.get(pick.index)?;
         Some(ProgramPrefillPlan {

@@ -269,7 +269,7 @@ remain Router 503s.
 | `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |
 | `progress_ttl` | `false` | Fit the existing Progress-TTL for cold P/D turns. |
 | `guarded_local_prefill` | `false` | Allow guarded D-local prefill in static NIXL pull gRPC P/D. |
-| `reserve_prefill_work` | `false` | Static P/D only. Atomically choose P and reserve its queued work. Native and Program requests in the pool both see the queued work. With KV-aware routing at zero temperature and warm remote disabled, equal work and request counts are resolved by hashing the Program key with each endpoint. |
+| `reserve_prefill_work` | `false` | Static P/D only. Atomically choose P and reserve its queued work. Only Program placement sees the queued work. With KV-aware routing at zero temperature and warm remote disabled, equal work and request counts are resolved by hashing the Program key with each endpoint. |
 | `prefill_recompute_weight` | `1` | Positive integer multiplying new tokens when ranking KV-aware P candidates. Accounting uses unweighted work. |
 | `explicit_ttl` | `false` | honor request-supplied `kv_retention_ttl` (bounded by `max_acting_ttl_seconds`) |
 | `exclusive_capacity_accounting` | `true` | treat native D occupancy and Program reservations as the same KV instead of adding them |
@@ -278,7 +278,7 @@ remain Router 503s.
 | `kv_events` | `false` | subscribe to KV events for advisory residency; never authorizes a transfer |
 | `kv_hash_mode` | `sha256` | `sha256`, `python_hash_seed`, `xxhash_cbor` |
 
-For example, set `"pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}` in the Program scheduling JSON to count work while waiting for a P permit. With `kv_aware`, the score is outstanding tokens plus the weighted estimate of new tokens. If any eligible P has unknown work, all candidates use request counts for that decision. Other policies keep their own selection rules. In particular, Native `least_load` can choose a different P while a Program waits. Cancelling rolls back the pending charge. Dispatch transfers it to the active ledger in the same operation. Set `reserve_prefill_work` to `false` or omit it to restore in-flight-only accounting.
+For example, set `"pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}` in the Program scheduling JSON to count work while waiting for a P permit. With `kv_aware`, the score is outstanding tokens plus the weighted estimate of new tokens. If any eligible P has unknown work, all candidates use request counts for that decision. Native policies see only dispatched work. Cancelling rolls back the pending charge. Dispatch transfers it to the active ledger in the same operation. Set `reserve_prefill_work` to `false` or omit it to restore in-flight-only accounting.
 
 ### `pd` — warm remote KV reuse
 
