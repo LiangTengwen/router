@@ -522,13 +522,15 @@ async fn grpc_program_validates_workers_and_labels_every_rank_on_add() {
         .unwrap_err();
     assert!(error.to_string().contains("does not support token IDs"));
     assert!(registry.get_prefill_workers().is_empty());
-    for (version, reason) in [
-        ("0.29.0", "requires vLLM 0.30.0"),
-        ("unknown", "requires vLLM 0.30.0"),
-        ("0.30.0", "metrics_base_urls"),
+    for (version, alias, reason) in [
+        ("0.29.0", None, "requires vLLM 0.30.0"),
+        ("unknown", None, "requires vLLM 0.30.0"),
+        ("0.30.0", Some("alias,variant"), "comma in a model alias"),
+        ("0.30.0", None, "metrics_base_urls"),
     ] {
         let mut state = MockVllmRs::default();
         state.server_info.engine_version = version.into();
+        state.served_model_aliases = alias.into_iter().map(str::to_owned).collect();
         let worker = MockVllmRsServer::spawn_with_state(state).await;
         let error = router
             .add_decode_server(worker.grpc_url.clone())

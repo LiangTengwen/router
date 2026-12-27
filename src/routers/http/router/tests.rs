@@ -4586,7 +4586,7 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
             "/get_server_info",
             get(|| async {
                 Json(serde_json::json!({
-                    "kv_block_size": 16, "served_model_aliases": ["metadata-alias"]
+                    "kv_block_size": 16, "served_model_aliases": ["metadata-alias,variant"]
                 }))
             }),
         );
@@ -4611,10 +4611,6 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
         &worker,
         "served-alias"
     ));
-    assert!(crate::kv_index::discovery::worker_serves_base_model(
-        &worker,
-        "metadata-alias"
-    ));
     assert!(!crate::kv_index::discovery::worker_serves_base_model(
         &worker, "adapter"
     ));
@@ -4635,13 +4631,19 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
         None,
     )
     .await;
-    let worker = BasicWorker::new(url, WorkerType::Regular).with_labels(labels);
-    assert!(crate::kv_index::discovery::worker_serves_base_model(
-        &worker,
-        "metadata-alias"
-    ));
+    let worker: Arc<dyn Worker> =
+        Arc::new(BasicWorker::new(url, WorkerType::Regular).with_labels(labels));
+    assert_eq!(
+        inferred_lora_name(std::slice::from_ref(&worker), "adapter"),
+        Some("adapter")
+    );
+    assert_eq!(
+        worker.metadata().labels["served_model_aliases"],
+        "metadata-alias,variant"
+    );
     assert!(!crate::kv_index::discovery::worker_serves_base_model(
-        &worker, "adapter"
+        worker.as_ref(),
+        "adapter"
     ));
     server.abort();
 }

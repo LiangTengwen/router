@@ -994,7 +994,6 @@ pub(crate) async fn served_model_labels(
     {
         aliases.extend(info.served_model_aliases);
     }
-    aliases.retain(|name| !name.contains(',') && !name.trim().is_empty());
     if !aliases.is_empty() {
         aliases.sort_unstable();
         aliases.dedup();
