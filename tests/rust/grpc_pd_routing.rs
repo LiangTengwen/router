@@ -315,9 +315,10 @@ async fn grpc_program_reprices_prefill_after_waiting_for_decode() {
     let program = config.program_scheduling.as_mut().unwrap();
     program.pd.max_decode_requests_per_target = 1;
     let publisher = KvPublisher::bind();
-    config
-        .pd_kv_event_sources
-        .insert(prefill.grpc_url.clone(), prefill_source(&publisher));
+    config.pd_kv_event_sources.insert(
+        prefill.grpc_url.clone(),
+        prefill_source(&publisher, "mock-model"),
+    );
     let router = program_router(config).await;
     let prompt: Vec<u32> = (0..33).collect();
     router.pin_test_token_ids(prompt.clone());
@@ -1817,13 +1818,13 @@ async fn grpc_pd_power_of_two_uses_local_prefill_load() {
     drop(held);
 }
 
-fn prefill_source(publisher: &KvPublisher) -> PdKvEventSources {
+fn prefill_source(publisher: &KvPublisher, model: &str) -> PdKvEventSources {
     PdKvEventSources {
         endpoints: vec![publisher.endpoint.clone()],
         replay_endpoints: Some(vec![publisher.replay_endpoint.clone()]),
         block_size: 16,
-        model: Some("mock-model".into()),
-        hybrid: Some(publisher.layout("mock-model", 16)),
+        model: Some(model.into()),
+        hybrid: Some(publisher.layout(model, 16)),
     }
 }
 
@@ -1851,7 +1852,12 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
         let sources = prefills
             .iter()
             .zip(&publishers)
-            .map(|(prefill, publisher)| (prefill.grpc_url.clone(), prefill_source(publisher)))
+            .map(|(prefill, publisher)| {
+                (
+                    prefill.grpc_url.clone(),
+                    prefill_source(publisher, "mock-model"),
+                )
+            })
             .collect();
         let policy = PolicyConfig::KvAware {
             router_temperature: 0.0,
@@ -2127,30 +2133,25 @@ impl Drop for GuardedPrefill {
 
 impl GuardedPrefill {
     async fn turn(&self, id: &str) -> axum::response::Response {
-        let mut req = completion(json!(self.prompt), true);
-        req.other.insert(
-            "vllm_xargs".into(),
-            json!({"agentic_context": {"program_id": id, "expected_resume": true}}),
-        );
-        self.router.route_completion(None, &req, None).await
+        guarded_turn(self.router.as_ref(), id, &self.prompt).await
     }
 }
 
-async fn guarded_prefill(
-    ranks: usize,
-    pinned: bool,
-    replay: bool,
-    reported_load: (usize, usize),
-) -> GuardedPrefill {
-    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
-    use vllm_router_rs::{routers::RouterFactory, server as pd};
+async fn guarded_turn(
+    router: &dyn RouterTrait,
+    id: &str,
+    prompt: &[u32],
+) -> axum::response::Response {
+    let mut req = completion(json!(prompt), true);
+    req.other.insert(
+        "vllm_xargs".into(),
+        json!({"agentic_context": {"program_id": id, "expected_resume": true}}),
+    );
+    router.route_completion(None, &req, None).await
+}
 
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        served_model_name: "test-model".into(),
-        finish_kv_transfer_params: Some(prefill_kv()),
-        ..Default::default()
-    })
-    .await;
+async fn guarded_decode(ranks: usize, replay: bool) -> (MockVllmRsServer, Vec<KvPublisher>) {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
     let publishers: Vec<_> = (0..ranks).map(|_| KvPublisher::bind()).collect();
     let mut layout = publishers[0].layout("test-model", 16);
     if ranks > 1 {
@@ -2185,22 +2186,21 @@ async fn guarded_prefill(
         kv_routing_capabilities: Some(serde_json::to_vec(&layout).unwrap()),
     };
     let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "test-model", sources).await;
-    let (metrics_url, metrics) = program_metrics_with_load(reported_load).await;
-    let mut config = program_pool(&[&prefill], &[&decode], 4, &metrics_url);
+    (decode, publishers)
+}
+
+async fn guarded_router(
+    mut config: RouterConfig,
+    prompt: &[u32],
+) -> (
+    std::sync::Arc<vllm_router_rs::server::AppContext>,
+    Box<dyn RouterTrait>,
+) {
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
+    metrics();
     let pd = &mut config.program_scheduling.as_mut().unwrap().pd;
     pd.guarded_local_prefill = true;
     pd.max_decode_requests_per_target = 1;
-    if pinned {
-        let RoutingMode::VllmPrefillDecode { decode_urls, .. } = &mut config.mode else {
-            unreachable!()
-        };
-        decode_urls[0].push_str("@0");
-    }
-    if replay {
-        config
-            .pd_worker_pairs
-            .insert(prefill.grpc_url.clone(), vec![decode.grpc_url.clone()]);
-    }
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
     let feature = pd::PdPrefillBypassConfig {
         policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),
@@ -2214,13 +2214,43 @@ async fn guarded_prefill(
     let ctx = create_test_context(config);
     let router = RouterFactory::create_router(&ctx).await.unwrap();
     feature.install(router.as_ref()).unwrap();
-    let prompt: Vec<u32> = (0..33).collect();
-    publishers[0].restore(&prompt[..32], 16).await;
     router
         .as_any()
         .downcast_ref::<VllmPDRouter>()
         .unwrap()
-        .pin_test_token_ids(prompt.clone());
+        .pin_test_token_ids(prompt.to_vec());
+    (ctx, router)
+}
+
+async fn guarded_prefill(
+    ranks: usize,
+    pinned: bool,
+    replay: bool,
+    reported_load: (usize, usize),
+) -> GuardedPrefill {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        served_model_name: "test-model".into(),
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await;
+    let (decode, publishers) = guarded_decode(ranks, replay).await;
+    let (metrics_url, metrics) = program_metrics_with_load(reported_load).await;
+    let mut config = program_pool(&[&prefill], &[&decode], 4, &metrics_url);
+    if pinned {
+        let RoutingMode::VllmPrefillDecode { decode_urls, .. } = &mut config.mode else {
+            unreachable!()
+        };
+        decode_urls[0].push_str("@0");
+    }
+    if replay {
+        config
+            .pd_worker_pairs
+            .insert(prefill.grpc_url.clone(), vec![decode.grpc_url.clone()]);
+    }
+    let prompt: Vec<u32> = (0..33).collect();
+    let (ctx, router) = guarded_router(config, &prompt).await;
+    publishers[0].restore(&prompt[..32], 16).await;
     GuardedPrefill {
         ctx,
         router,
@@ -2317,17 +2347,101 @@ async fn grpc_program_guarded_prefill_rejects_busy_ledger_until_body_drains() {
     }
 }
 
+fn local_refusal() -> tonic::Status {
+    let mut refusal = tonic::Status::failed_precondition("local prefill budget exceeded");
+    refusal.metadata_mut().insert(
+        "x-vllm-error-code",
+        "local_prefill_limit_exceeded".parse().unwrap(),
+    );
+    refusal
+}
+
+#[tokio::test]
+async fn grpc_program_2p2d_reprices_each_turn_and_keeps_decode_through_local_retry() {
+    let gate = HoldGate::new(1);
+    let prefill = |progress_gate| {
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            served_model_name: "test-model".into(),
+            finish_kv_transfer_params: Some(prefill_kv()),
+            progress: vec![24],
+            progress_gate,
+            ..Default::default()
+        })
+    };
+    let p0 = prefill(Some(gate.clone())).await;
+    let p1 = prefill(None).await;
+    let (d0, warm) = guarded_decode(1, false).await;
+    let (d1, cold) = guarded_decode(1, false).await;
+    let (metrics_url, metrics) = program_metrics().await;
+    let mut config = program_pool(&[&p0, &p1], &[&d0, &d1], 1, &metrics_url);
+    config
+        .program_scheduling
+        .as_mut()
+        .unwrap()
+        .pd
+        .max_prefill_requests_per_target = 2;
+    let publishers = [KvPublisher::bind(), KvPublisher::bind()];
+    for (p, events) in [&p0, &p1].into_iter().zip(&publishers) {
+        config
+            .pd_kv_event_sources
+            .insert(p.grpc_url.clone(), prefill_source(events, "test-model"));
+        config.pd_worker_pairs.insert(
+            p.grpc_url.clone(),
+            vec![d0.grpc_url.clone(), d1.grpc_url.clone()],
+        );
+    }
+    let prompt: Vec<_> = (0..41).collect();
+    let (_ctx, router) = guarded_router(config, &prompt).await;
+    tokio::join!(
+        publishers[0].restore(&prompt[..32], 16),
+        publishers[1].restore(&prompt[..16], 16),
+        warm[0].restore(&prompt[..32], 16),
+        cold[0].restore(&[], 16)
+    );
+    let turn = |name, len| guarded_turn(router.as_ref(), name, &prompt[..len]);
+    // The first stream owns D0. A competing Program must use D1.
+    let first = turn("session", 41).await;
+    assert_eq!(d0.captured().len(), 1);
+    assert_eq!(p0.captured().len(), 1);
+    let mut peer = Box::pin(turn("peer", 41));
+    tokio::select! {
+        _ = &mut peer => panic!("peer should be waiting for P0"),
+        _ = wait_gauge(&p0, 24.0) => {}
+    }
+    drain_success(first).await;
+    // Before progress P0 would win (9 + 9 < 25). Its report reverses the choice.
+    drain_success(turn("session", 41).await).await;
+    assert_eq!(p1.captured().len(), 1);
+    gate.release();
+    drain_success(peer.await).await;
+    drain_success(turn("session", 41).await).await;
+    drain_success(turn("session", 33).await).await;
+    *d0.state.next_generate.lock().unwrap() = Some(Err(local_refusal()));
+    drain_success(turn("session", 33).await).await;
+
+    let (p0, p1, d0, d1) = (p0.captured(), p1.captured(), d0.captured(), d1.captured());
+    assert_eq!((p0.len(), p1.len(), d0.len(), d1.len()), (4, 1, 6, 1));
+    assert_eq!(p0[1].request_id, d1[0].request_id);
+    for (p, d) in [(&p0[0], 0), (&p1[0], 1), (&p0[2], 2), (&p0[3], 5)] {
+        assert_eq!(p.request_id, d0[d].request_id);
+    }
+    for (call, remote) in d0.iter().zip([true, true, true, false, false, true]) {
+        assert_eq!(
+            call.kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
+            remote
+        );
+    }
+    assert_ne!(d0[4].request_id, d0[5].request_id);
+    metrics.abort();
+}
+
 async fn check_guarded_prefill(ranks: usize, pinned: bool) {
     use vllm_router_rs::backend::pb;
 
     let fixture = guarded_prefill(ranks, pinned, false, (0, 0)).await;
     let (prefill, decode) = (&fixture.prefill, &fixture.decode);
 
-    let mut refusal = tonic::Status::failed_precondition("local prefill budget exceeded");
-    refusal.metadata_mut().insert(
-        "x-vllm-error-code",
-        "local_prefill_limit_exceeded".parse().unwrap(),
-    );
+    let refusal = local_refusal();
     let late_refusal = Ok(vec![
         Ok(pb::GenerateResponse {
             prompt_info: Some(Default::default()),
