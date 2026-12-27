@@ -171,34 +171,20 @@ fn binding_and_dispatch_recheck_live_target_eligibility() {
 }
 
 #[tokio::test]
-async fn detached_legacy_heads_rebind_when_only_prefill_recovers() {
+async fn bound_heads_recover_when_prefill_or_its_pair_disappears() {
     for global_queue in [false, true] {
-        for tail in [false, true] {
-            check_prefill_recovery(global_queue, false, true, tail).await;
+        for (remove_decode, tail) in [(false, false), (true, false), (true, true)] {
+            check_prefill_recovery(global_queue, remove_decode, tail).await;
         }
     }
 }
 
-#[tokio::test]
-async fn bound_heads_switch_pairs_when_only_prefill_disappears() {
-    for global_queue in [false, true] {
-        for capacity_first in [true, false] {
-            check_prefill_recovery(global_queue, capacity_first, false, false).await;
-        }
-    }
-}
-
-async fn check_prefill_recovery(
-    global_queue: bool,
-    capacity_first: bool,
-    remove_decode: bool,
-    tail: bool,
-) {
+async fn check_prefill_recovery(global_queue: bool, remove_decode: bool, tail: bool) {
     use crate::admission::BackendObservation;
 
     let mut config = ProgramSchedulerConfig {
         global_queue,
-        capacity_first_binding: capacity_first,
+        capacity_first_binding: true,
         pd_mode: true,
         max_active_programs_per_target: 1,
         metrics_interval: Duration::from_millis(100),

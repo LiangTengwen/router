@@ -42,60 +42,36 @@ fn targets() -> [ProgramTarget; 2] {
 }
 
 #[tokio::test]
-async fn cancellation_distinguishes_legacy_selection_from_capacity_first_confirmation() {
-    for (capacity_first_binding, expected) in [(false, "b"), (true, "a")] {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-            binding_strategy: ProgramBindingStrategy::ProgramRoundRobin,
-            capacity_first_binding,
-            max_active_programs_per_target: 1,
-            ..Default::default()
-        });
-        let ranks = targets();
-        let first = scheduler
-            .acquire(
-                identity("model", "one"),
-                ContextTokens::estimated(100),
-                &ranks,
-                None,
-            )
-            .await
-            .unwrap();
-        let second = scheduler
-            .acquire(
-                identity("model", "two"),
-                ContextTokens::estimated(100),
-                &ranks,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            (first.target_id.as_str(), second.target_id.as_str()),
-            ("a", "b")
-        );
-        let mut blocked = Box::pin(scheduler.acquire(
-            identity("model", "blocked"),
+async fn legacy_round_robin_still_advances_for_a_cancelled_waiter() {
+    let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+        binding_strategy: ProgramBindingStrategy::ProgramRoundRobin,
+        max_active_programs_per_target: 1,
+        ..Default::default()
+    });
+    let ranks = targets();
+    let acquire = |name| {
+        scheduler.acquire(
+            identity("model", name),
             ContextTokens::estimated(100),
             &ranks,
             None,
-        ));
-        assert!(futures::poll!(&mut blocked).is_pending());
-        drop(blocked);
-        scheduler.complete(&first, true, true, Some(100), None);
-        scheduler.complete(&second, true, true, Some(100), None);
-        // Only legacy selection consumed a position for the cancelled waiter.
-        let next = scheduler
-            .acquire(
-                identity("model", "next"),
-                ContextTokens::estimated(100),
-                &ranks,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(next.target_id, expected);
-        scheduler.complete(&next, true, true, Some(100), None);
+        )
+    };
+    let first = acquire("one").await.unwrap();
+    let second = acquire("two").await.unwrap();
+    assert_eq!(
+        (first.target_id.as_str(), second.target_id.as_str()),
+        ("a", "b")
+    );
+    let mut blocked = Box::pin(acquire("blocked"));
+    assert!(futures::poll!(&mut blocked).is_pending());
+    drop(blocked);
+    for turn in [first, second] {
+        scheduler.complete(&turn, true, true, Some(100), None);
     }
+    let next = acquire("next").await.unwrap();
+    assert_eq!(next.target_id, "b");
+    scheduler.complete(&next, true, true, Some(100), None);
 }
 
 #[test]

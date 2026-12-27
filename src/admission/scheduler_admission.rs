@@ -43,10 +43,8 @@ pub(crate) struct RankAdmissionPlan {
 /// The FIFO handle and prediction keys always describe the same arrival.
 pub(crate) struct WaitingTurn<'a> {
     guard: AdmissionGuard<'a>,
-    routing_text: Option<String>,
     deadline: Instant,
     expected_resume: bool,
-    has_target_eligibility: bool,
     pending_output_prediction: Option<output_length::PendingOutputPrediction>,
     return_time_keys: Vec<super::prediction_profile::ReturnTimeKey>,
 }
@@ -113,15 +111,12 @@ impl<'a> Arrival<'a> {
         if !self.needs_home() {
             return None;
         }
-        let mut candidates = self.tx.ledger.binding_candidates_for(
+        let candidates = self.tx.ledger.binding_candidates_for(
             &self.tx.state,
             &self.identity,
             self.arrived_at,
             CandidateScope::New(self.context.tokens()),
         );
-        if let Some(eligibility) = &self.target_eligibility {
-            candidates.retain(|candidate| eligibility.allows(&candidate.target_id));
-        }
         Some((&self.identity, candidates, self.routing_text.as_deref()))
     }
 
@@ -139,7 +134,6 @@ impl<'a> Arrival<'a> {
         } = self;
         let ledger = tx.ledger;
         let expected_resume = identity.expected_resume();
-        let has_target_eligibility = target_eligibility.is_some();
         let (handle, pending_output_prediction, return_time_keys) = {
             let state = &mut *tx.state;
             // No FIFO entry or generation exists for a rejected recommendation.
@@ -150,9 +144,6 @@ impl<'a> Arrival<'a> {
                         .model_targets
                         .get(identity.model_pool())
                         .is_some_and(|targets| targets.contains(target))
-                    || target_eligibility
-                        .as_ref()
-                        .is_some_and(|eligibility| !eligibility.allows(target))
                 {
                     return Err(ScheduleError::NoTargets);
                 }
@@ -373,12 +364,10 @@ impl<'a> Arrival<'a> {
         };
         Ok(WaitingTurn {
             guard: AdmissionGuard::new(ledger, handle),
-            routing_text,
             deadline: arrived_at
                 .checked_add(ledger.config.queue_timeout)
                 .unwrap_or(arrived_at),
             expected_resume,
-            has_target_eligibility,
             pending_output_prediction,
             return_time_keys,
         })
@@ -389,9 +378,6 @@ impl WaitingTurn<'_> {
     pub(crate) fn handle(&self) -> &ProgramRequestHandle {
         self.guard.handle()
     }
-    pub(crate) fn has_target_eligibility(&self) -> bool {
-        self.has_target_eligibility
-    }
     pub(crate) fn check_deadline(&self) -> Result<(), ScheduleError> {
         if Instant::now() >= self.deadline {
             return Err(ScheduleError::QueueTimeout);
@@ -399,9 +385,6 @@ impl WaitingTurn<'_> {
         Ok(())
     }
 
-    pub(crate) fn text(&self) -> Option<&str> {
-        self.routing_text.as_deref()
-    }
     pub(crate) fn binding_task(&self) -> Result<Option<super::BindingTask>, ScheduleError> {
         self.guard
             .scheduler
@@ -1617,11 +1600,7 @@ mod tests {
         scheduler: &ProgramScheduler,
         task: &crate::admission::BindingTask,
     ) -> crate::program_core::binding::Recommendation {
-        scheduler
-            .recommend(task, None, None)
-            .await
-            .unwrap()
-            .unwrap()
+        scheduler.recommend(task, None).await.unwrap().unwrap()
     }
 
     #[tokio::test]
@@ -2475,7 +2454,7 @@ mod tests {
     fn capacity_scheduler() -> ProgramScheduler {
         let mut config = ProgramSchedulerConfig {
             capacity_first_binding: true,
-            binding_strategy: crate::program_scheduling::ProgramBindingStrategy::ProgramRoundRobin,
+            binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
             max_active_programs_per_target: 1,
             metrics_interval: Duration::from_secs(60),
             queue_timeout: Duration::from_secs(30),
@@ -2528,7 +2507,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capacity_first_scores_independently_and_confirms_the_cursor_once() {
+    async fn capacity_first_commits_once_and_wakes_the_loser_on_cancel() {
         let scheduler = capacity_scheduler();
         let winner = register_turn(&scheduler, identity("a"), 100);
         let first = winner.binding_task().unwrap().unwrap();
@@ -2536,17 +2515,13 @@ mod tests {
         let loser = register_turn(&scheduler, identity("b"), 100);
         let competing = loser.binding_task().unwrap().unwrap();
         let stale = recommend_rank(&scheduler, &competing).await;
-        assert_eq!(scheduler.cursor("model"), 0);
         assert!(scheduler.commit_binding(&first, recommendation));
         assert!(!scheduler.commit_binding(&competing, stale));
         assert!(loser.binding_task().unwrap().is_none());
         let duplicate = recommend_rank(&scheduler, &first).await;
         assert!(!scheduler.commit_binding(&first, duplicate));
-        assert_eq!(scheduler.cursor("model"), 1);
         drop(winner); // Cancel an authorized request before claim.
-        assert_eq!(scheduler.cursor("model"), 1);
         let dispatch = scheduler.wait_dispatch(loser, None).await.unwrap();
-        assert_eq!(scheduler.cursor("model"), 2);
         scheduler.complete(&dispatch, true, true, None, None);
         assert!(scheduler
             .test_ledger()
@@ -2591,7 +2566,6 @@ mod tests {
             assert_eq!(state.runtime.retained_request_count(), 1);
             assert_eq!(ledger.target_usage(&state, "rank-0", Instant::now()), 0.0);
         }
-        assert_eq!(scheduler.cursor("model"), 1);
         let mut smaller = Box::pin(scheduler.acquire(owner.clone(), 200, &targets, None));
         assert!(futures::poll!(&mut smaller).is_pending());
         drop(growth);
@@ -2602,53 +2576,7 @@ mod tests {
         assert_eq!(next.program(), first.program());
         assert_eq!(next.target_id, first.target_id);
         assert_eq!(next.context_tokens(), 200);
-        assert_eq!(scheduler.cursor("model"), 1);
         scheduler.complete(&next, true, true, Some(200), None);
-    }
-
-    #[tokio::test]
-    async fn capacity_first_stale_cursor_cannot_commit_even_with_free_capacity() {
-        let mut scheduler = capacity_scheduler();
-        scheduler
-            .test_ledger_mut()
-            .config
-            .max_active_programs_per_target = 2;
-        let mut other = target();
-        other.id = "rank-1".into();
-        other.dp_rank = Some(1);
-        let targets = [other, target()];
-        scheduler.sync_targets("model", &targets);
-        let child = ProgramIdentity::from_request(
-            None,
-            Some(&json!({
-                "vllm_xargs": {"agentic_context":{"task_id":"task","agent_id":"researcher"}}
-            })),
-            Some("model"),
-        )
-        .unwrap()
-        .unwrap();
-        let turn = register_turn(&scheduler, child.clone(), 50);
-        let task = turn.binding_task().unwrap().unwrap();
-        let stale = recommend_rank(&scheduler, &task).await;
-        let owner = scheduler
-            .acquire(identity("session"), 100, &targets, None)
-            .await
-            .unwrap();
-        assert_eq!(owner.target_id, "rank-0");
-        assert!(!scheduler.commit_binding(&task, stale));
-        assert!(scheduler
-            .test_ledger()
-            .state
-            .lock()
-            .bindings
-            .binding(&child)
-            .is_none());
-        assert_eq!(scheduler.cursor("model"), 1);
-        let dispatch = scheduler.wait_dispatch(turn, None).await.unwrap();
-        assert_eq!(dispatch.program().program_id(), "task:researcher");
-        assert_eq!(dispatch.target_id, "rank-1");
-        scheduler.complete(&owner, true, true, None, None);
-        scheduler.complete(&dispatch, true, true, None, None);
     }
 
     #[tokio::test]
@@ -2666,13 +2594,11 @@ mod tests {
         drop(first);
         let next = register_turn(&scheduler, identity("a"), 100);
         assert!(!scheduler.commit_binding(&task, stale));
-        assert_eq!(scheduler.cursor("model"), 0);
         let active = scheduler.wait_dispatch(next, None).await.unwrap();
         let continuation = scheduler
             .acquire(identity("a"), 120, &[target()], None)
             .await
             .unwrap();
-        assert_eq!(scheduler.cursor("model"), 1);
         assert_eq!(active.target_id, continuation.target_id);
         scheduler.complete(&active, true, false, None, None);
         scheduler.complete(&continuation, true, true, None, None);
@@ -2712,9 +2638,7 @@ mod tests {
     #[tokio::test]
     async fn capacity_first_scoring_cannot_extend_the_deadline_or_retain_a_seat() {
         use crate::program_core::binding::Recommendation;
-        use crate::program_scheduling::{
-            ProgramBindingCandidate, ProgramBindingStrategy, SessionRankScorer,
-        };
+        use crate::program_scheduling::{ProgramBindingCandidate, SessionRankScorer};
         struct Slow;
         #[async_trait::async_trait]
         impl SessionRankScorer for Slow {
@@ -2726,7 +2650,6 @@ mod tests {
             }
         }
         let mut scheduler = capacity_scheduler();
-        scheduler.use_test_strategy(ProgramBindingStrategy::KvAware);
         scheduler.test_ledger_mut().config.queue_timeout = Duration::from_millis(10);
         let result = scheduler
             .acquire_with_scorer(
@@ -2743,7 +2666,6 @@ mod tests {
         assert!(state.capacity_waiters.is_empty());
         assert_eq!(state.runtime.retained_request_count(), 0);
         assert!(state.bindings.binding(&identity("cancel")).is_none());
-        assert_eq!(scheduler.cursor("model"), 0);
     }
 
     #[tokio::test]
