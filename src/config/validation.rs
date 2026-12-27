@@ -828,6 +828,14 @@ impl ConfigValidator {
                         .into(),
                 });
             }
+            if program.binding_strategy == ProgramBindingStrategy::KvAware
+                && matches!(&config.mode, RoutingMode::Regular { worker_urls }
+                    if worker_urls.iter().any(|url| !crate::backend::is_grpc_url(url)))
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "kv_aware Program binding requires gRPC workers".into(),
+                });
+            }
             if program.pd.guarded_local_prefill
                 && (!config.supports_grpc_program_pairs()
                     || config.enable_igw
@@ -1981,6 +1989,14 @@ mod tests {
             .contains("kv_aware Program binding"));
         config.policy = pd_config_with_static_kv_sources().policy;
         ConfigValidator::validate(&config).unwrap();
+        let mut http = config.clone();
+        http.mode = RoutingMode::Regular {
+            worker_urls: vec!["http://worker:8000".into()],
+        };
+        assert!(ConfigValidator::validate(&http)
+            .unwrap_err()
+            .to_string()
+            .contains("gRPC workers"));
 
         config.enable_igw = true;
         assert!(ConfigValidator::validate(&config)

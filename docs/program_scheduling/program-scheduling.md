@@ -99,11 +99,9 @@ A rank's active count is the larger of the gateway's in-flight count and
 the worker's latest fresh running count. With reusable KV, the score is
 remaining Prefill work plus new Prefill work, multiplied by the active
 count after the new request joins.
-The gRPC frontend supplies the exact
-post-truncation IDs that dispatch will send. HTTP reuses the per-worker input
-preparation result. A recommendation takes no worker load and fails closed
-if the scoring snapshot contains a replaced worker. Changing the transport
-preserves the Program key and both scheduling switches.
+KV-aware Program binding requires gRPC workers. Scoring uses the same
+post-truncation token IDs as dispatch and does not reserve worker load.
+If a registration changes during scoring, the Router retries placement.
 
 
 ```bash

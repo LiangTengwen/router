@@ -159,13 +159,6 @@ fn completion_lora_is_null(request: &CompletionRequest) -> bool {
 
 /// Completion's worker-render contract admits only modeled extension fields.
 pub(crate) fn completion_cache_read_fallback(request: &CompletionRequest) -> Option<&'static str> {
-    completion_cache_read_fallback_for(request, false)
-}
-
-pub(crate) fn completion_cache_read_fallback_for(
-    request: &CompletionRequest,
-    program_binding: bool,
-) -> Option<&'static str> {
     if let Some(reason) =
         cache_read_fallback(&request.other, request.echo, request.logprobs.is_some())
     {
@@ -200,15 +193,9 @@ pub(crate) fn completion_cache_read_fallback_for(
                 "vllm_xargs" => {
                     value.is_null()
                         || value.as_object().is_some_and(|args| {
-                            args.iter().all(|(key, value)| match key.as_str() {
-                                "kv_cache_report_mode" => value.as_str() == Some("incremental"),
-                                // Scheduling metadata does not alter the prefix. Accept
-                                // only the bounded object or JSON encoding we recognize.
-                                "agentic_context" if program_binding => {
-                                    crate::request_identity::canonical_context(Some(&request.other))
-                                        .is_ok_and(|context| context.is_some())
-                                }
-                                _ => false,
+                            args.iter().all(|(key, value)| {
+                                key == "kv_cache_report_mode"
+                                    && value.as_str() == Some("incremental")
                             })
                         })
                 }
@@ -218,48 +205,6 @@ pub(crate) fn completion_cache_read_fallback_for(
         return Some("unsupported_cache_identity");
     }
     None
-}
-
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[test]
-fn completion_credit_accepts_only_recognized_program_metadata() {
-    use serde_json::json;
-    let context = json!({"program_id":"p"});
-    for (args, allowed) in [
-        (json!({"agentic_context":context}), true),
-        (
-            json!({"agentic_context":context.to_string(),"kv_cache_report_mode":"incremental"}),
-            true,
-        ),
-        (json!({"agentic_context":"invalid"}), false),
-        (json!({"agentic_context":context,"unknown":true}), false),
-        (
-            json!({"agentic_context":context,"kv_cache_report_mode":"full"}),
-            false,
-        ),
-    ] {
-        let mut request: CompletionRequest = serde_json::from_value(json!({
-            "prompt":[1,2], "vllm_xargs":args,
-        }))
-        .unwrap();
-        assert_eq!(
-            completion_cache_read_fallback(&request),
-            Some("unsupported_cache_identity")
-        );
-        assert_eq!(
-            completion_cache_read_fallback_for(&request, true).is_none(),
-            allowed,
-            "{args}"
-        );
-        request
-            .other
-            .insert("skip_reading_prefix_cache".into(), json!(true));
-        assert_eq!(
-            completion_cache_read_fallback_for(&request, true),
-            Some("skip_prefix_cache")
-        );
-    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

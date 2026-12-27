@@ -58,7 +58,7 @@ use axum::{
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use placement::Destination;
-use program_placement::{HttpPlacementInputs, Inputs, ProgramPlacement, TransparentInputs};
+use program_placement::ProgramPlacement;
 use reqwest::Client;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use runtime::hold_load_until_body_done;
@@ -429,12 +429,6 @@ struct ProgramArrival<'a> {
     grpc_tokens: Option<&'a [u32]>,
     identity: ProgramIdentityLookup<'a>,
     tokens: ProgramTokenEvidence,
-}
-
-struct TransparentProgram<'a> {
-    scheduler: &'a Arc<ProgramScheduler>,
-    model_pool: &'a ResolvedProgramModelPool,
-    identity: ProgramIdentity,
 }
 
 /// Deadline of the startup wait and `add_worker`: probes and retry sleeps
@@ -1043,7 +1037,10 @@ impl Router {
             None => PROGRAM_MODEL_POOL_ALL.into(),
             Some(model)
                 if exact
-                    || (self.program_scheduler.is_some()
+                    || (self
+                        .program_scheduler
+                        .as_ref()
+                        .is_some_and(|s| s.uses_kv_aware_binding())
                         && self
                             .worker_registry
                             .any_worker(|worker| Self::serves_program_alias(worker, model))) =>
@@ -1129,12 +1126,9 @@ impl Router {
             ScheduleError::NoTargets => {
                 (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response()
             }
-            ScheduleError::QueueTimeout => (
-                StatusCode::TOO_MANY_REQUESTS,
-                axum::Extension(ScheduleError::QueueTimeout),
-                error.to_string(),
-            )
-                .into_response(),
+            ScheduleError::QueueTimeout => {
+                (StatusCode::TOO_MANY_REQUESTS, error.to_string()).into_response()
+            }
         }
     }
 
@@ -1176,7 +1170,6 @@ impl Router {
         typed_req: &T,
         endpoint: &str,
         arrival: &ProgramArrival<'_>,
-        placement: &typed_placement::TypedPlacement<'_, T>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
         let Some(scheduler) = &self.program_scheduler else {
             return Ok(None);
@@ -1194,25 +1187,18 @@ impl Router {
             return Ok(None);
         };
         let input_text = typed_req.extract_text_for_program_scheduling();
-        let scorer = scheduler.uses_kv_aware_binding().then(|| {
+        let scorer = if scheduler.uses_kv_aware_binding() {
             let (lora_name, cache_salt) = typed_req.cache_identity();
-            let (inputs, skip_read) = match arrival.grpc_tokens {
-                Some(ids) => (Inputs::Prepared(KvRequestTokens::Shared(Some(ids))), false),
-                None => (
-                    Inputs::Http(placement),
-                    placement.cache_read_fallback(true).is_some(),
-                ),
-            };
-            ProgramPlacement {
+            Some(ProgramPlacement {
                 router: self,
                 model_pool,
-                model: typed_req.get_model(),
                 lora_name,
                 cache_salt,
-                skip_read,
-                inputs,
-            }
-        });
+                ids: arrival.grpc_tokens.ok_or(ScheduleError::NoTargets)?,
+            })
+        } else {
+            None
+        };
         self.acquire_program_completion_for_identity(
             scheduler,
             identity,
@@ -1227,19 +1213,27 @@ impl Router {
 
     async fn acquire_program_completion_from_payload(
         &self,
-        program: TransparentProgram<'_>,
-        placement: &TransparentInputs<'_>,
+        headers: Option<&HeaderMap>,
+        request: Option<&serde_json::Value>,
         model_id: Option<&str>,
+        endpoint: &str,
+        input_text: &str,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
-        let TransparentProgram {
-            scheduler,
-            model_pool,
-            identity,
-        } = program;
-        let request = placement.body;
-        let endpoint = placement.path;
+        let Some(scheduler) = &self.program_scheduler else {
+            return Ok(None);
+        };
+        let model_pool = self.resolved_program_model_pool(model_id);
+        let Some(identity) = ProgramIdentity::from_request_with_enable_key(
+            headers,
+            request,
+            Some(&model_pool.scheduler_key),
+            scheduler.enable_key(),
+        )?
+        else {
+            return Ok(None);
+        };
         let prepared_facts = self.prepared_token_facts(
-            exact_prompt_tokens_from_json(Some(request)),
+            exact_prompt_tokens_from_json(request),
             None,
             model_id,
             &model_pool.scheduler_key,
@@ -1248,33 +1242,24 @@ impl Router {
         // A transparent proxy only observes Engine usage on the wire: a
         // streaming body without `stream_options.include_usage` cannot verify
         // a prepared fact, so exact mode must keep the estimate.
-        let observable = request.get("stream").and_then(serde_json::Value::as_bool) != Some(true)
-            || request
-                .pointer("/stream_options/include_usage")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-        let scorer = scheduler.uses_kv_aware_binding().then(|| ProgramPlacement {
-            router: self,
-            model_pool,
-            model: model_id,
-            lora_name: request.get("lora_name").and_then(serde_json::Value::as_str),
-            cache_salt: request
-                .get("cache_salt")
-                .and_then(serde_json::Value::as_str),
-            skip_read: http_cache_read_fallback(request).is_some(),
-            inputs: Inputs::Http(placement),
+        let observable = request.is_none_or(|body| {
+            body.get("stream").and_then(serde_json::Value::as_bool) != Some(true)
+                || body
+                    .pointer("/stream_options/include_usage")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
         });
         self.acquire_program_completion_for_identity(
             scheduler,
             identity,
-            model_pool,
+            &model_pool,
             endpoint,
-            &serde_json::to_string(request).unwrap_or_default(),
+            input_text,
             ProgramTokenEvidence {
                 prepared: prepared_facts,
                 observable,
             },
-            scorer.as_ref(),
+            None,
         )
         .await
     }
@@ -1329,6 +1314,9 @@ impl Router {
         tokens: ProgramTokenEvidence,
         scorer: Option<&ProgramPlacement<'_>>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
+        if scheduler.uses_kv_aware_binding() && scorer.is_none() {
+            return Err(ScheduleError::NoTargets);
+        }
         let (estimated_context_tokens, calibration) = self.program_token_estimator.estimate(
             TokenEstimateScope::new(&model_pool.scheduler_key, endpoint),
             input_text,
@@ -1767,8 +1755,16 @@ impl Router {
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
         let requested_model = model_id.or_else(|| typed_req.get_model());
-        let model_pool = self.resolved_program_model_pool(requested_model);
-        let model_id = model_pool.routing_model();
+        let kv_program = self
+            .program_scheduler
+            .as_ref()
+            .is_some_and(|s| s.uses_kv_aware_binding());
+        let model_id = requested_model.filter(|model| self.worker_registry.has_model(model));
+        let model_pool = self.resolved_program_model_pool(if kv_program {
+            requested_model
+        } else {
+            model_id
+        });
 
         // Re-check live URLs. Mix is rejected at init / add_worker; this
         // catches a registry that somehow became mixed.
@@ -1961,7 +1957,7 @@ impl Router {
             typed_req,
             headers,
             route,
-            &model_pool,
+            model_id,
             arrival.grpc_tokens,
             completion,
         );
@@ -1979,21 +1975,24 @@ impl Router {
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
                 let program_completion = match self
-                    .acquire_program_completion(headers, typed_req, route, arrival, placement)
+                    .acquire_program_completion(headers, typed_req, route, arrival)
                     .await
                 {
                     Ok(completion) => completion,
+                    Err(ScheduleError::QueueTimeout) if kv_program => {
+                        let mut response =
+                            Self::schedule_error_response(ScheduleError::QueueTimeout);
+                        response
+                            .extensions_mut()
+                            .insert(ScheduleError::QueueTimeout);
+                        return response;
+                    }
                     Err(error) => return Self::schedule_error_response(error),
                 };
                 let forced_worker_url = program_completion
                     .as_ref()
                     .map(|completion| completion.dispatch().target_id.as_str());
-                let policy = if program_completion.is_some()
-                    && self
-                        .program_scheduler
-                        .as_ref()
-                        .is_some_and(|scheduler| scheduler.uses_kv_aware_binding())
-                {
+                let policy = if program_completion.is_some() && kv_program {
                     self.kv_program_policy(model_id)
                 } else {
                     self.policy_for_model(model_id)
@@ -2072,7 +2071,7 @@ impl Router {
 
                 response
             },
-            // A backend 429 may be retried. Admission has already spent its queue budget.
+            // Do not restart the KV admission deadline after a local timeout.
             |res, _| {
                 is_retryable_status(res.status())
                     && res.extensions().get::<ScheduleError>().is_none()
@@ -2953,86 +2952,28 @@ impl RouterTrait for Router {
         let start = Instant::now();
 
         let model_id = body.get("model").and_then(serde_json::Value::as_str);
-        let model_pool;
-        let program = if let Some(scheduler) = self
-            .program_scheduler
-            .as_ref()
-            .filter(|_| *method == Method::POST)
-        {
-            model_pool = self.resolved_program_model_pool(model_id);
-            match ProgramIdentity::from_request_with_enable_key(
-                headers,
-                Some(&body),
-                Some(&model_pool.scheduler_key),
-                scheduler.enable_key(),
-            ) {
-                Ok(identity) => identity.map(|identity| TransparentProgram {
-                    scheduler,
-                    model_pool: &model_pool,
-                    identity,
-                }),
-                Err(error) => {
-                    RouterMetrics::record_request_error(path, "program_scheduling_error");
-                    return Self::schedule_error_response(error);
-                }
-            }
-        } else {
-            None
-        };
-        let registry_model = program.as_ref().and_then(|p| p.model_pool.registry_model());
-        let routing_model = match &program {
-            Some(program) => program.model_pool.routing_model(),
-            None => model_id.filter(|model| self.worker_registry.has_model(model)),
-        };
-        let kv_program = program
-            .as_ref()
-            .is_some_and(|program| program.scheduler.uses_kv_aware_binding());
-        let placement = TransparentInputs {
-            router: self,
-            headers,
-            body: &body,
-            path,
-            cache: Default::default(),
-        };
-        let program_completion = if let Some(program) = program {
-            match self
-                .acquire_program_completion_from_payload(program, &placement, model_id)
-                .await
-            {
-                Ok(completion) => completion,
-                Err(error) => {
-                    RouterMetrics::record_request_error(path, "program_scheduling_error");
-                    return Self::schedule_error_response(error);
-                }
-            }
-        } else {
-            None
-        };
-        let workers = match &program_completion {
-            Some(completion) => self
-                .program_worker(&completion.dispatch().target_id, registry_model)
-                .into_iter()
-                .collect(),
-            None => self.available_workers(routing_model),
-        };
+        let routing_model = model_id.filter(|model| self.worker_registry.has_model(model));
+        let workers = self.available_workers(routing_model);
         if workers.is_empty() {
             RouterMetrics::record_request_error(path, "no_available_workers");
-            return (StatusCode::SERVICE_UNAVAILABLE, "No available workers").into_response();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No available workers".to_string(),
+            )
+                .into_response();
         }
 
-        // Scoring and admission may span registration changes. Reuse the
-        // committed worker's render and resolve its live policy afterwards.
-        let mut http_inputs = if kv_program {
-            placement.for_workers(&workers).await
+        let policy = self.policy_for_model(routing_model);
+        let kv_ops = kv_aware_ops(policy.as_ref());
+        // Serializing the whole body is expensive when it carries base64
+        // media; only consumers that actually read the text pay for it.
+        let request_text = if (policy.needs_request_text() && !policy.needs_cache_routing_key())
+            || self.program_scheduler.is_some()
+        {
+            serde_json::to_string(&body).ok()
         } else {
             None
         };
-        let policy = if kv_program {
-            self.kv_program_policy(routing_model)
-        } else {
-            self.policy_for_model(routing_model)
-        };
-        let kv_ops = kv_aware_ops(policy.as_ref());
         let is_stream = body
             .get("stream")
             .and_then(serde_json::Value::as_bool)
@@ -3061,14 +3002,12 @@ impl RouterTrait for Router {
             routing_model,
             model_id,
         );
-        let prepare = !kv_program
-            && *method == Method::POST
+        let http_inputs = if *method == Method::POST
             && (kv_ops.is_some() || policy.needs_cache_routing_key())
             && !keys.kv.as_ref().is_some_and(|key| {
                 kv_ops.is_some_and(|ops| ops.has_affinity(&workers, lora_name, cache_salt, key))
-            });
-        if prepare {
-            http_inputs = Some(Arc::new(
+            }) {
+            Some(
                 prepare_http_kv_inputs(
                     &self.client,
                     &self.worker_registry,
@@ -3081,16 +3020,38 @@ impl RouterTrait for Router {
                     kv_ops.is_some(),
                 )
                 .await,
-            ));
-        }
+            )
+        } else {
+            None
+        };
+        let request_tokens = http_inputs
+            .as_ref()
+            .map(KvRequestTokens::PerWorker)
+            .unwrap_or(KvRequestTokens::Shared(None));
         let cache_read_fallback = kv_ops.and_then(|_| http_cache_read_fallback(&body));
         if let Some(reason) = cache_read_fallback {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
-        let request_tokens = http_inputs
-            .as_deref()
-            .map(KvRequestTokens::PerWorker)
-            .unwrap_or(KvRequestTokens::Shared(None));
+        let program_completion = if *method == Method::POST {
+            match self
+                .acquire_program_completion_from_payload(
+                    headers,
+                    Some(&body),
+                    model_id,
+                    path,
+                    request_text.as_deref().unwrap_or_default(),
+                )
+                .await
+            {
+                Ok(completion) => completion,
+                Err(error) => {
+                    RouterMetrics::record_request_error(path, "program_scheduling_error");
+                    return Self::schedule_error_response(error);
+                }
+            }
+        } else {
+            None
+        };
         let request = RegularRequest {
             history: None,
             policy: policy.as_ref(),
@@ -3104,8 +3065,8 @@ impl RouterTrait for Router {
         let destination = match &program_completion {
             Some(completion) => Destination::Program {
                 target: &completion.dispatch().target_id,
-                prepared_workers: &workers,
-                expected_model: registry_model,
+                // The transparent proxy permits aliases outside the registry.
+                expected_model: None,
             },
             None => Destination::Native {
                 workers: &workers,
@@ -3124,7 +3085,7 @@ impl RouterTrait for Router {
                 LegacyText::CacheKey => Some(Cow::Owned(
                     crate::protocols::spec::cache_routing::for_route(&body, path),
                 )),
-                LegacyText::Request => serde_json::to_string(&body).ok().map(Cow::Owned),
+                LegacyText::Request => request_text.as_deref().map(Cow::Borrowed),
             },
         );
         let Some(selection) = selection else {
