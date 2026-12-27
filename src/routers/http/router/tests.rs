@@ -1282,6 +1282,25 @@ fn inferred_adapter_requires_a_complete_pool_of_base_model_names() {
         None
     );
     assert_eq!(inferred_lora_name(&[base], "adapter"), Some("adapter"));
+    let unlabeled_with_alias = [worker("http://aliased", UNLABELED_WORKER_MODEL_ID, "alias")];
+    assert!(!crate::kv_index::discovery::worker_serves_base_model(
+        unlabeled_with_alias[0].as_ref(),
+        UNLABELED_WORKER_MODEL_ID,
+    ));
+    assert_eq!(
+        inferred_lora_name(&unlabeled_with_alias, UNLABELED_WORKER_MODEL_ID),
+        None
+    );
+    assert_eq!(
+        inferred_lora_name(&unlabeled_with_alias, "adapter"),
+        Some("adapter")
+    );
+    let unlabeled_only = [worker(
+        "http://unclassified",
+        UNLABELED_WORKER_MODEL_ID,
+        UNLABELED_WORKER_MODEL_ID,
+    )];
+    assert_eq!(inferred_lora_name(&unlabeled_only, "adapter"), None);
     let mut router = create_test_kv_router();
     let (supervisor, _) =
         crate::kv_index::KvIndexSupervisor::new_http_full_attention(Client::new());

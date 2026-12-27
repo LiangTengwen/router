@@ -1044,12 +1044,17 @@ pub(crate) fn inferred_lora_name<'a>(
     // aliases leaves the identity unclassified.
     (!workers.is_empty()
         && workers.iter().all(|worker| {
+            // Preserve HTTP inference when the requested model matches the
+            // registry ID, including the unlabeled marker.
+            if worker.model_id() == requested {
+                return false;
+            }
             let mut known_base = false;
             for name in worker_base_model_names(worker.as_ref()) {
                 if name == requested {
                     return false;
                 }
-                known_base = true;
+                known_base |= name != UNLABELED_WORKER_MODEL_ID;
             }
             known_base
         }))
