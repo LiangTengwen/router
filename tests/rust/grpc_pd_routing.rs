@@ -2335,7 +2335,7 @@ async fn grpc_program_2p2d_reprices_each_turn_and_keeps_decode_through_local_ret
     let p0 = prefill(Some(gate.clone())).await;
     let p1 = prefill(None).await;
     let (d0, warm) = guarded_decode(1, false).await;
-    let (d1, cold) = guarded_decode(1, false).await;
+    let (d1, alternate_cache) = guarded_decode(1, false).await;
     let (metrics_url, metrics) = program_metrics().await;
     let mut config = program_pool(&[&p0, &p1], &[&d0, &d1], 1, &metrics_url);
     config
@@ -2355,12 +2355,14 @@ async fn grpc_program_2p2d_reprices_each_turn_and_keeps_decode_through_local_ret
         );
     }
     let prompt: Vec<_> = (0..41).collect();
+    // Share the first block with the original prompt, then use a different suffix.
+    let alternate: Vec<_> = (0..16).chain(100..125).collect();
     let (_ctx, router) = guarded_router(config, &prompt).await;
     tokio::join!(
         publishers[0].restore(&prompt[..32], 16),
         publishers[1].restore(&prompt[..16], 16),
         warm[0].restore(&prompt[..32], 16),
-        cold[0].restore(&[], 16)
+        alternate_cache[0].restore(&alternate[..32], 16)
     );
     let turn = |name, len| guarded_turn(router.as_ref(), name, &prompt[..len]);
     // The first stream owns D0. A competing Program must use D1.
@@ -2383,19 +2385,35 @@ async fn grpc_program_2p2d_reprices_each_turn_and_keeps_decode_through_local_ret
     *d0.state.next_generate.lock().unwrap() = Some(Err(local_refusal()));
     drain_success(turn("session", 33).await).await;
 
-    let (p0, p1, d0, d1) = (p0.captured(), p1.captured(), d0.captured(), d1.captured());
-    assert_eq!((p0.len(), p1.len(), d0.len(), d1.len()), (4, 1, 6, 1));
-    assert_eq!(p0[1].request_id, d1[0].request_id);
+    let (p0, p1, d0_calls, d1_calls) = (p0.captured(), p1.captured(), d0.captured(), d1.captured());
+    assert_eq!(
+        (p0.len(), p1.len(), d0_calls.len(), d1_calls.len()),
+        (4, 1, 6, 1)
+    );
+    assert_eq!(p0[1].request_id, d1_calls[0].request_id);
     for (p, d) in [(&p0[0], 0), (&p1[0], 1), (&p0[2], 2), (&p0[3], 5)] {
-        assert_eq!(p.request_id, d0[d].request_id);
+        assert_eq!(p.request_id, d0_calls[d].request_id);
     }
-    for (call, remote) in d0.iter().zip([true, true, true, false, false, true]) {
+    for (call, remote) in d0_calls.iter().zip([true, true, true, false, false, true]) {
         assert_eq!(
             call.kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
             remote
         );
     }
-    assert_ne!(d0[4].request_id, d0[5].request_id);
+    assert_ne!(d0_calls[4].request_id, d0_calls[5].request_id);
+
+    // D1 can reuse 32 tokens for this prompt compared with 16 on D0.
+    // The bound Program stays on D0. A new Program with the same prompt takes D1.
+    drain_success(guarded_turn(router.as_ref(), "session", &alternate).await).await;
+    let d0_calls = d0.captured();
+    assert_eq!(d0_calls.len(), 7);
+    assert_eq!(d0_calls[6].token_ids, alternate);
+    assert_eq!(d1.captured().len(), 1);
+    drain_success(guarded_turn(router.as_ref(), "fresh", &alternate).await).await;
+    assert_eq!(d0.captured().len(), 7);
+    let d1_calls = d1.captured();
+    assert_eq!(d1_calls.len(), 2);
+    assert_eq!(d1_calls[1].token_ids, alternate);
     metrics.abort();
 }
 
