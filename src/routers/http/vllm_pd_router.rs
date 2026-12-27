@@ -3719,9 +3719,7 @@ mod tests {
                 router.runtime.pd_router.worker_registry.clone(),
                 Some(Arc::new(crate::policies::KvAwarePolicy::default())),
                 None,
-                false,
-                true,
-                true,
+                &Default::default(),
             )
             .await,
         );

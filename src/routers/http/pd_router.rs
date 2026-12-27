@@ -1036,9 +1036,7 @@ impl PdRouterBase {
                     kv_aware_ops(decode_policy.as_ref())
                         .is_some()
                         .then(|| decode_policy.clone()),
-                    ctx.router_config.kv_event_strict_recovery,
-                    ctx.router_config.allows_hybrid_pd_sources(),
-                    ctx.router_config.epd.is_none(),
+                    &ctx.router_config,
                 )
                 .await,
             )

@@ -47,6 +47,7 @@ pub(super) struct PdKvState {
     targets: Mutex<HashMap<String, TargetRegistration>>,
     worker_pairs: Option<HashMap<String, HashSet<String>>>,
     allow_hybrid_layouts: bool,
+    grpc_program: bool,
     render_images: bool,
     nixl_decode_replay: bool,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -75,9 +76,7 @@ impl PdKvState {
         registry: Arc<WorkerRegistry>,
         prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
         decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
-        strict_recovery: bool,
-        allow_hybrid_layouts: bool,
-        render_images: bool,
+        config: &crate::config::RouterConfig,
     ) -> Arc<Self> {
         let mut state = Self::new_with_statics(client, sources);
         state.worker_pairs = (!pairs.is_empty()).then(|| {
@@ -88,11 +87,14 @@ impl PdKvState {
         });
         state.api_key = api_key;
         state.prefix_preparation_timeout = prefix_preparation_timeout;
-        state.allow_hybrid_layouts = allow_hybrid_layouts;
-        state.render_images = render_images;
+        state.allow_hybrid_layouts = config.allows_hybrid_pd_sources();
+        state.grpc_program = config.supports_grpc_program_pairs();
+        state.render_images = config.epd.is_none();
         state.nixl_decode_replay = connector == KvConnector::Nixl;
         state.supervisor.set_worker_auth(kv_probe_auth);
-        state.supervisor.set_strict_recovery(strict_recovery);
+        state
+            .supervisor
+            .set_strict_recovery(config.kv_event_strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
         state.registry = Some(registry);
@@ -150,6 +152,7 @@ impl PdKvState {
             targets: Mutex::new(HashMap::new()),
             worker_pairs: None,
             allow_hybrid_layouts: true,
+            grpc_program: false,
             render_images: true,
             nixl_decode_replay: false,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -312,10 +315,12 @@ impl PdKvState {
         for (stage, (workers, policy)) in pools.into_iter().enumerate() {
             let Some(policy) = policy else { continue };
             for worker in workers.iter().filter(|worker| is_current(worker)) {
-                // An unpinned request can reach any publisher. Bind its KV
-                // index only while the registration proves a unique owner.
+                // A Program must keep the same physical rank across turns.
                 let registration = registrations.get(worker.base_url()).filter(|reg| {
-                    worker.dp_rank().is_some() || reg.provider.is_none() || reg.current.is_some()
+                    !self.grpc_program
+                        || worker.dp_rank().is_some()
+                        || reg.provider.is_none()
+                        || reg.current.is_some()
                 });
                 let target = TargetRegistration {
                     revision: registration.map_or(0, |registration| registration.revision),
@@ -636,7 +641,7 @@ impl PdKvState {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
         let base = worker.base_url();
         let revision = self.supervisor.local_prefill_revision(base, rank)?;
-        if worker.dp_rank().is_none() {
+        if self.grpc_program && worker.dp_rank().is_none() {
             // An unpinned RPC may reach any rank, even one without a subscriber.
             let registration = self.supervisor.worker_registration_for_worker(base)?;
             if registration.revision != revision || registration.current.is_none() {
@@ -1302,7 +1307,7 @@ mod kv_input_tests {
     }
 
     #[tokio::test]
-    async fn multi_publisher_price_requires_a_pinned_rank() {
+    async fn grpc_program_multi_publisher_price_requires_a_pinned_rank() {
         let (base, server) = models_server().await;
         let base = format!("{base}/d");
         let a = TestPublisher::new("kv/a");
@@ -1314,7 +1319,7 @@ mod kv_input_tests {
         let mut rank = b.static_source("m").hybrid.unwrap().ranks.remove(0);
         rank.rank = 1;
         source.hybrid.as_mut().unwrap().ranks.push(rank);
-        let state =
+        let mut state =
             PdKvState::new_with_statics(Client::new(), HashMap::from([(base.clone(), source)]));
         let policy = KvAwarePolicy::default();
         let workers: [Arc<dyn Worker>; 2] = [
@@ -1326,20 +1331,23 @@ mod kv_input_tests {
                 WorkerType::Decode,
             )),
         ];
-        state.bind(&workers, &policy).await;
-        for (worker, pinned) in workers.iter().zip([false, true]) {
-            let input = [(worker.as_ref(), &[vec![1, 2, 3]][..], true)];
-            assert_eq!(
-                policy
-                    .prepare_decode_prices(&input, &mut PromptHashes::new(), false)
-                    .is_some(),
-                pinned
-            );
-            assert_eq!(
-                policy.estimate_prefill_work(&input, &mut PromptHashes::new())[0]
-                    .placement_verified,
-                pinned
-            );
+        for grpc_program in [false, true] {
+            state.grpc_program = grpc_program;
+            state.bind(&workers, &policy).await;
+            for (worker, pinned) in workers.iter().zip([false, true]) {
+                let input = [(worker.as_ref(), &[vec![1, 2, 3]][..], true)];
+                assert_eq!(
+                    policy
+                        .prepare_decode_prices(&input, &mut PromptHashes::new(), false)
+                        .is_some(),
+                    !grpc_program || pinned
+                );
+                assert_eq!(
+                    policy.estimate_prefill_work(&input, &mut PromptHashes::new())[0]
+                        .placement_verified,
+                    !grpc_program || pinned
+                );
+            }
         }
         server.abort();
     }
@@ -1461,9 +1469,7 @@ mod kv_input_tests {
             registry.clone(),
             Some(prefill_policy.clone()),
             Some(decode_policy.clone()),
-            false,
-            true,
-            true,
+            &Default::default(),
         )
         .await;
         tokio::join!(
