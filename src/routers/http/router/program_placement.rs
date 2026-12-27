@@ -5,6 +5,7 @@ use super::*;
 use crate::policies::{kv_aware_policy, QualifiedKvInput};
 use crate::program_core::binding::Recommendation;
 use crate::program_scheduling::{ProgramBindingCandidate, SessionRankScorer};
+
 pub(super) struct ProgramPlacement<'a> {
     pub router: &'a Router,
     pub model_pool: &'a ResolvedProgramModelPool,

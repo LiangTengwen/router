@@ -6513,6 +6513,12 @@ fn program_rank_must_match_the_registered_model_and_role() {
                     ("served_model_aliases".into(), "alias".into()),
                 ]),
             )));
+        let pool = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}alias");
+        for kv_program in [false, true] {
+            let workers =
+                Router::workers_for_program_model_pool(&router.worker_registry, &pool, kv_program);
+            assert_eq!(workers.len(), usize::from(regular && kv_program));
+        }
         for model in ["base", "alias", "other"] {
             assert_eq!(
                 router.program_worker(url, Some(model)).is_some(),

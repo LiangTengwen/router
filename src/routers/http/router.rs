@@ -780,11 +780,13 @@ impl Router {
                         continue;
                     }
                     let mut epoch = scheduler.begin_observation(&targets);
-                    super::program_adapter::guard_registered_samples(
-                        &mut epoch,
-                        &worker_registry,
-                        WorkerType::Regular,
-                    );
+                    if scheduler.capacity_first() {
+                        super::program_adapter::guard_registered_samples(
+                            &mut epoch,
+                            &worker_registry,
+                            WorkerType::Regular,
+                        );
+                    }
                     let (observations, failures) = provider.observe(&targets).await;
                     let failed_now = failures
                         .iter()
@@ -1014,7 +1016,11 @@ impl Router {
             let snapshots = model_pools
                 .iter()
                 .map(|model_pool| {
-                    let workers = Self::workers_for_program_model_pool(worker_registry, model_pool);
+                    let workers = Self::workers_for_program_model_pool(
+                        worker_registry,
+                        model_pool,
+                        scheduler.uses_kv_aware_binding(),
+                    );
                     let targets: Arc<[ProgramTarget]> = Self::program_targets(&workers).into();
                     (model_pool.clone(), targets)
                 })
@@ -1067,6 +1073,7 @@ impl Router {
     fn workers_for_program_model_pool(
         worker_registry: &WorkerRegistry,
         model_pool: &str,
+        kv_program: bool,
     ) -> Vec<Arc<dyn Worker>> {
         let named = model_pool.strip_prefix(PROGRAM_MODEL_POOL_NAMED_PREFIX);
         let mut workers = if let Some(model) = named {
@@ -1078,6 +1085,9 @@ impl Router {
         } else {
             return Vec::new();
         };
+        if !kv_program {
+            return workers;
+        }
         // IGW shares this registry with PD. A PD rank cannot serve a whole turn.
         workers.retain(|worker| worker.worker_type() == WorkerType::Regular);
         if let Some(model) = named.filter(|_| workers.is_empty()) {
@@ -1102,7 +1112,13 @@ impl Router {
                     return entry.targets.clone();
                 }
             }
-            let workers = Self::workers_for_program_model_pool(&self.worker_registry, &cache_key);
+            let workers = Self::workers_for_program_model_pool(
+                &self.worker_registry,
+                &cache_key,
+                self.program_scheduler
+                    .as_ref()
+                    .is_some_and(|s| s.uses_kv_aware_binding()),
+            );
             let targets: Arc<[ProgramTarget]> = Self::program_targets(&workers).into();
             if self.worker_registry.revision() != registry_revision {
                 continue;
@@ -1760,11 +1776,12 @@ impl Router {
             .as_ref()
             .is_some_and(|s| s.uses_kv_aware_binding());
         let model_id = requested_model.filter(|model| self.worker_registry.has_model(model));
-        let model_pool = self.resolved_program_model_pool(if kv_program {
+        let program_model = if kv_program {
             requested_model
         } else {
             model_id
-        });
+        };
+        let model_pool = self.resolved_program_model_pool(program_model);
 
         // Re-check live URLs. Mix is rejected at init / add_worker; this
         // catches a registry that somehow became mixed.
@@ -1911,7 +1928,7 @@ impl Router {
         let prepared_facts = self.prepared_token_facts(
             typed_req.exact_input_token_count(),
             prepared.as_ref(),
-            requested_model,
+            program_model,
             &model_pool.scheduler_key,
             route,
         );
@@ -1962,6 +1979,11 @@ impl Router {
             completion,
         );
         let placement = &placement;
+        let expected_model = if kv_program {
+            model_pool.registry_model()
+        } else {
+            model_id
+        };
         let history = history.as_ref();
         // KV-aware retries may bypass a target without rewriting its binding.
         let failed_workers = Mutex::new(Vec::new());
@@ -2003,7 +2025,7 @@ impl Router {
                     .select(
                         policy.as_ref(),
                         pin.as_deref(),
-                        forced_worker_url,
+                        forced_worker_url.map(|target| (target, expected_model)),
                         &excluded,
                         attempt,
                         history.map(|capture| &capture.request),
