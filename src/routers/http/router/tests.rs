@@ -4819,12 +4819,21 @@ async fn test_grpc_health_generate_is_explicitly_not_implemented() {
 
 #[tokio::test]
 async fn test_add_worker_rejects_mixed_scheme() {
-    let router = create_test_regular_router();
+    let mut router = create_test_regular_router();
     let err = router
         .add_worker("grpc://127.0.0.1:50051")
         .await
         .unwrap_err();
     assert!(err.contains("mixed"), "{err}");
+
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+        ..Default::default()
+    })));
+    let err = router.add_worker("http://worker:8000").await.unwrap_err();
+    assert!(err.contains("gRPC workers"), "{err}");
 }
 
 /// An axum backend that echoes the header names and values it received, so a

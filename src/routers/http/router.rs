@@ -2246,6 +2246,14 @@ impl Router {
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        if self
+            .program_scheduler
+            .as_ref()
+            .is_some_and(|s| s.uses_kv_aware_binding())
+            && !crate::backend::is_grpc_url(worker_url)
+        {
+            return Err("kv_aware Program binding requires gRPC workers".into());
+        }
         let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());

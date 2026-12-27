@@ -856,7 +856,7 @@ impl ConfigValidator {
             }
             if program.binding_strategy == ProgramBindingStrategy::KvAware
                 && matches!(&config.mode, RoutingMode::Regular { worker_urls }
-                    if worker_urls.iter().any(|url| !crate::backend::is_grpc_url(url)))
+                    if has_service_discovery || worker_urls.iter().any(|url| !crate::backend::is_grpc_url(url)))
             {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "kv_aware Program binding requires gRPC workers".into(),
@@ -2054,6 +2054,20 @@ mod tests {
         http.mode = RoutingMode::Regular {
             worker_urls: vec!["http://worker:8000".into()],
         };
+        assert!(ConfigValidator::validate(&http)
+            .unwrap_err()
+            .to_string()
+            .contains("gRPC workers"));
+
+        // K8s registers HTTP endpoints even if the initial pool is empty.
+        http.mode = RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        http.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            selector: [("role".into(), "regular".into())].into(),
+            ..Default::default()
+        });
         assert!(ConfigValidator::validate(&http)
             .unwrap_err()
             .to_string()
