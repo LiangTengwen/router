@@ -4262,8 +4262,6 @@ mod admission_tests {
         let mut input = ProgramPrefillInput {
             workers: &p,
             key: Some(("model", "program")),
-            request_text: None,
-            headers: None,
             prompt_tokens: 33,
             recompute_weight: 8,
         };

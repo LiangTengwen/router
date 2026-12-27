@@ -1928,10 +1928,7 @@ impl VllmPDRouter {
                     && decode_urls
                         .iter()
                         .all(|url| crate::backend::is_grpc_url(url)),
-                kv_connector,
-                ctx.router_config
-                    .mode
-                    .get_prefill_policy(&ctx.router_config.policy),
+                &ctx.router_config,
             )?;
             program.validate_pd_discovery(
                 discovery_address.is_some()

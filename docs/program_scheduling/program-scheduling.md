@@ -76,7 +76,7 @@ vllm-router \
 
 `--policy` remains the native request-level fallback for requests without Program identity. `binding_strategy` in `program-scheduling.json` independently selects the initial Rank for a new Program. After startup, verify that the diagnostics contain the expected number of concrete DP Ranks and fresh backend observations before sending production traffic.
 
-For example, `{"capacity_first_binding":true,"binding_strategy":"program_round_robin"}` delays the initial choice until a Rank has room.
+With gRPC workers and `--policy kv_aware`, set `{"capacity_first_binding":true,"binding_strategy":"kv_aware"}` to delay the initial choice until a Rank has room. These options must be enabled together.
 Sessions and nested tasks retain separate identities. Both regular Workers and PD decode Ranks use the same admission checks.
 The policy scores a read-only candidate list. A stale choice consumes neither a seat nor a round-robin step.
 On a later turn the Program reuses its valid placement and checks the new demand.
@@ -91,8 +91,6 @@ A retained Decode seat also passes the growth check before replacing its
 previous budget. A shorter turn cannot release KV still reported by the engine.
 Set `capacity_first_binding` to `false` and use a legacy strategy to restore binding before queuing.
 
-For KV-based initial placement, set `capacity_first_binding` to `true`,
-`binding_strategy` to `kv_aware` and the regular worker policy to `kv_aware`.
 If no eligible rank can reuse any tokens, the Router chooses the rank with
 the fewest active requests, breaking ties by remaining Prefill tokens.
 A rank's active count is the larger of the gateway's in-flight count and
@@ -125,7 +123,7 @@ All fields below belong to `program_scheduling`. Values omitted from the JSON ob
 | `global_queue` | `false` | When `false`, a paused Program can resume only on its bound Rank. When `true`, resume first tries the previous Rank and may then select another Rank that passes the cross-Rank capacity gates. |
 | `resume_order` | `mru` | Orders ordinary Rank-local resume candidates within the same force-resume, request-priority, and segment-yield tier. Supported values are `mru` and `fcfs`; cross-Rank resume is always FCFS. |
 | `cross_rank_headroom_ratio` | `1.2` | Controls cross-Rank migration conservatism. A destination must have at least the source Rank's free capacity plus this multiple of the Program's complete estimated context. It has no effect when `global_queue` is `false`. |
-| `capacity_first_binding` | `false` | Set to `true` to rank only targets that can admit the front turn. Incompatible with `binding_only`. |
+| `capacity_first_binding` | `false` | Enable only with `kv_aware` binding to rank targets that can admit the front turn. Incompatible with `binding_only`. |
 | `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, and `kv_aware`. The last option requires `capacity_first_binding` and prepared KV inputs for KV scoring. |
 | `hash_virtual_nodes` | `160` | Sets the number of virtual nodes used by `consistent_hash` initial binding. It has no effect on the other binding strategies. |
 | `token_capacity_per_dp_rank` | `null` | Supplies the logical KV-token capacity of each concrete DP Rank. A value enables token-based admission, growth reserve, capacity repair, and cross-Rank headroom checks; `null` falls back to the Program-count guard. `reasoning_token_balance` requires this value. The deprecated input alias `token_capacity_per_target` is accepted but is never emitted when the configuration is serialized. |

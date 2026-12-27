@@ -2,7 +2,7 @@
 //! synchronous; no rendering, registry discovery or permit waits under lock.
 use super::{pd_program_adapter, PdRuntime, ProgramPrefillCandidate};
 use crate::core::Worker;
-use crate::policies::{kv_aware_ops, pd};
+use crate::policies::pd;
 use crate::program_core::ProgramRef;
 use crate::routers::http::pd_types::{ProgramLoads, ProgramWork, QueuedPrefill};
 use axum::http::HeaderMap;
@@ -33,34 +33,27 @@ impl PdRuntime {
             .map(|(_, worker)| worker.clone())
             .collect();
         let policy = self.policy_registry.get_prefill_policy();
-        let prices = match &self.pd_router.kv_state {
-            Some(state) if kv_aware_ops(policy.as_ref()).is_some() => {
-                let (_, prices, _) = state
-                    .prepare_stages(
-                        &workers,
-                        &policy,
-                        &[],
-                        &policy,
-                        request,
-                        path,
-                        headers,
-                        Some(prompts),
-                        true,
-                    )
-                    .await;
-                prices
-            }
-            _ => None,
-        };
-        let (text, policy_headers) =
-            Self::program_policy_inputs(policy.as_ref(), request, path, headers);
+        let (_, prices, _) = self
+            .pd_router
+            .kv_state
+            .as_ref()?
+            .prepare_stages(
+                &workers,
+                &policy,
+                &[],
+                &policy,
+                request,
+                path,
+                headers,
+                Some(prompts),
+                true,
+            )
+            .await;
         let input = pd::ProgramPrefillInput {
             workers: &workers,
             key: runtime
                 .reserve_prefill_work
                 .then_some((program.model_pool(), program.program_id())),
-            request_text: text.as_deref(),
-            headers: policy_headers.as_ref(),
             prompt_tokens: prompts.iter().map(|ids| ids.len() as u64).sum(),
             recompute_weight: runtime.prefill_recompute_weight,
         };

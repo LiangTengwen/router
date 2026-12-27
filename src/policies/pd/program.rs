@@ -1,8 +1,8 @@
 //! First-turn D placement and independent per-turn P pricing.
 //! One unknown cost or backlog makes the whole KV pool compare requests.
-use super::{select_prefill, PdEndpoint, PdReadLoad, Stage, StageLoad};
+use super::{PdEndpoint, PdReadLoad, Stage, StageLoad};
 use crate::core::Worker;
-use crate::policies::{kv_aware_policy, LoadBalancingPolicy, RequestHeaders, ValidatedWorkPrices};
+use crate::policies::{kv_aware_policy, LoadBalancingPolicy, ValidatedWorkPrices};
 use crate::program_scheduling::ProgramBindingCandidate;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -56,8 +56,6 @@ pub(crate) struct ProgramPick {
 pub(crate) struct ProgramPrefillInput<'a> {
     pub workers: &'a [Arc<dyn Worker>],
     pub key: Option<(&'a str, &'a str)>,
-    pub request_text: Option<&'a str>,
-    pub headers: Option<&'a RequestHeaders>,
     pub prompt_tokens: u64,
     pub recompute_weight: u32,
 }
@@ -78,58 +76,43 @@ impl ProgramPrefillInput<'_> {
             .map(|worker| loads.sample(Stage::Prefill, &PdEndpoint::for_worker(worker.as_ref())))
             .collect();
         let requests: Vec<_> = samples.iter().map(|sample| sample.requests).collect();
-        if let Some(kv) = kv_aware_policy(policy) {
-            let work: Vec<_> = self
-                .workers
-                .iter()
-                .map(|worker| prices?.verified_prefill_tokens(worker.url()))
-                .collect();
-            let costs = token_costs(&samples, &work, self.recompute_weight);
-            // KV placement for a bound Program never consults Decode affinity.
-            let priced = costs.as_ref().and_then(|scores| {
-                kv.pick_prefill_tied(scores, &requests, |tied| {
-                    let Some(key) = self.key else {
-                        return crate::policies::pick_tied(tied);
-                    };
-                    tied.iter().copied().max_by_key(|&i| {
-                        let mut hash = DefaultHasher::new();
-                        (key, PdEndpoint::for_worker(self.workers[i].as_ref())).hash(&mut hash);
-                        hash.finish()
-                    })
+        let kv = kv_aware_policy(policy)?;
+        let work: Vec<_> = self
+            .workers
+            .iter()
+            .map(|worker| prices?.verified_prefill_tokens(worker.url()))
+            .collect();
+        let costs = token_costs(&samples, &work, self.recompute_weight);
+        // KV placement for a bound Program never consults Decode affinity.
+        let priced = costs.as_ref().and_then(|scores| {
+            kv.pick_prefill_tied(scores, &requests, |tied| {
+                let Some(key) = self.key else {
+                    return crate::policies::pick_tied(tied);
+                };
+                tied.iter().copied().max_by_key(|&i| {
+                    let mut hash = DefaultHasher::new();
+                    (key, PdEndpoint::for_worker(self.workers[i].as_ref())).hash(&mut hash);
+                    hash.finish()
                 })
-            });
-            let index = priced.or_else(|| {
-                let loads: Vec<_> = requests.iter().copied().enumerate().collect();
-                crate::policies::least_by_load(&loads)
-            })?;
-            crate::metrics::RouterMetrics::record_prefix_routing_decision(
-                "kv_aware",
-                "prefill",
-                if priced.is_some() {
-                    "prefix_cost"
-                } else {
-                    "load_fallback"
-                },
-            );
-            return Some(ProgramPick {
-                index,
-                missing_tokens: work[index],
-                context_tokens: Some(self.prompt_tokens),
-            });
-        }
-        let index = select_prefill(
-            policy,
-            self.workers,
-            &requests,
-            self.request_text,
-            self.headers,
-        )?
-        .0;
-        let context_tokens = Some(self.prompt_tokens);
+            })
+        });
+        let index = priced.or_else(|| {
+            let loads: Vec<_> = requests.iter().copied().enumerate().collect();
+            crate::policies::least_by_load(&loads)
+        })?;
+        crate::metrics::RouterMetrics::record_prefix_routing_decision(
+            "kv_aware",
+            "prefill",
+            if priced.is_some() {
+                "prefix_cost"
+            } else {
+                "load_fallback"
+            },
+        );
         Some(ProgramPick {
             index,
-            missing_tokens: context_tokens,
-            context_tokens,
+            missing_tokens: work[index],
+            context_tokens: Some(self.prompt_tokens),
         })
     }
 }

@@ -86,10 +86,13 @@ determines whether a separate `transfer_id` is needed.
 Map every D base URL to the corresponding HTTP metrics base. The P pressure
 guard also needs a mapping for each P unless `pd.prefill_kv_high_watermark`
 is zero. Omit `@rank` and `/metrics` in these mappings. The following
-configuration keeps binding before admission and queue reservations disabled.
+configuration enables capacity-first KV placement. Set both worker policies to
+`kv_aware` (for example with `--policy kv_aware`). Queued work reservations are optional.
 
 ```json
 {
+  "capacity_first_binding": true,
+  "binding_strategy": "kv_aware",
   "token_capacity_per_dp_rank": 32768,
   "enable_batch_gain_admission": false,
   "metrics_base_urls": {
@@ -99,9 +102,7 @@ configuration keeps binding before admission and queue reservations disabled.
 }
 ```
 
-For capacity-first KV placement set `capacity_first_binding` to `true`,
-`binding_strategy` to `kv_aware`, and the effective Decode policy to
-`kv_aware`. Admission supplies the eligible ranks. The policy compares
+Admission supplies the eligible ranks. The policy compares
 Program reservations plus the uncached prompt. If any price is missing,
 all ranks use the larger of the Program count and the worker's in-flight
 request count. Tied Decode ranks rotate within the model pool on successful multi-rank bindings. The Router
@@ -113,7 +114,7 @@ Service discovery, warm remote reads, LocalAppend and warm automatic TTL
 require HTTP P/D workers. The Router rejects incompatible configurations.
 KV-aware Program binding, queued Prefill reservations, recompute weighting
 and Decode request limits require static gRPC P/D pools. HTTP Program requests use the existing selection and admission path.
-The gRPC path excludes `cache_aware` Prefill and supports cold Progress-TTL.
+The gRPC Program path requires the KV settings above and supports cold Progress-TTL.
 
 ### Queue accounting and local prefill
 
@@ -244,7 +245,7 @@ remain Router 503s.
 | `token_capacity_per_dp_rank` | required in PD | KV tokens of one D rank; capacity and low-watermark checks use it |
 | `max_active_programs_per_target` | `0` (auto) | auto = `2 × pd.max_prefill_requests_per_target`, clamped to `[4, 64]`; set explicitly to reproduce a run |
 | `admission_waiting_request_threshold` | `0` (auto) | auto = `2 × pd.max_prefill_requests_per_target`, clamped to `[4, 64]`; `1` makes the active-Program bound ineffective |
-| `capacity_first_binding` | `false` | Set to `true` to rank only targets that can admit the front turn. Incompatible with `binding_only`. |
+| `capacity_first_binding` | `false` | Enable only with `kv_aware` binding to rank targets that can admit the front turn. Incompatible with `binding_only`. |
 | `binding_strategy` | `consistent_hash` | `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, `kv_aware` (requires `capacity_first_binding`) |
 | `global_queue` | `false` | one Router-wide Program queue instead of per-rank queues |
 | `resume_order` | `mru` | `mru` or `fcfs` |
