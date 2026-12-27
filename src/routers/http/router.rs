@@ -394,21 +394,20 @@ const PROGRAM_MODEL_POOL_NAMED_PREFIX: &str = "program:model:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedProgramModelPool {
     scheduler_key: String,
-    exact: bool,
 }
 
 impl ResolvedProgramModelPool {
     /// Native routing only selects a named policy on an exact registry match.
     fn routing_model(&self) -> Option<&str> {
-        self.registry_model().filter(|_| self.exact)
+        self.scheduler_key
+            .strip_prefix(PROGRAM_MODEL_POOL_NAMED_PREFIX)
     }
 
     fn registry_model(&self) -> Option<&str> {
         if self.scheduler_key == PROGRAM_MODEL_POOL_FALLBACK {
             Some(UNLABELED_WORKER_MODEL_ID)
         } else {
-            self.scheduler_key
-                .strip_prefix(PROGRAM_MODEL_POOL_NAMED_PREFIX)
+            self.routing_model()
         }
     }
 }
@@ -1038,36 +1037,14 @@ impl Router {
     }
 
     fn resolved_program_model_pool(&self, model_id: Option<&str>) -> ResolvedProgramModelPool {
-        let exact = model_id.is_some_and(|model| self.worker_registry.has_model(model));
         let scheduler_key = match model_id {
             None => PROGRAM_MODEL_POOL_ALL.into(),
-            Some(model)
-                if exact
-                    || (self
-                        .program_scheduler
-                        .as_ref()
-                        .is_some_and(|s| s.uses_kv_aware_binding())
-                        && self
-                            .worker_registry
-                            .any_worker(|worker| Self::serves_program_alias(worker, model))) =>
-            {
+            Some(model) if self.worker_registry.has_model(model) => {
                 format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}{model}")
             }
             Some(_) => PROGRAM_MODEL_POOL_FALLBACK.into(),
         };
-        ResolvedProgramModelPool {
-            scheduler_key,
-            exact,
-        }
-    }
-
-    // Unlabeled workers retain their shared fallback even when discovery
-    // supplies aliases for KV credit. A named worker must explicitly serve the alias.
-    fn serves_program_alias(worker: &dyn Worker, alias: &str) -> bool {
-        alias != UNLABELED_WORKER_MODEL_ID
-            && worker.worker_type() == WorkerType::Regular
-            && worker.model_id() != UNLABELED_WORKER_MODEL_ID
-            && crate::kv_index::discovery::worker_serves_base_model(worker, alias)
+        ResolvedProgramModelPool { scheduler_key }
     }
 
     fn workers_for_program_model_pool(
@@ -1085,17 +1062,9 @@ impl Router {
         } else {
             return Vec::new();
         };
-        if !kv_program {
-            return workers;
-        }
         // IGW shares this registry with PD. A PD rank cannot serve a whole turn.
-        workers.retain(|worker| worker.worker_type() == WorkerType::Regular);
-        if let Some(model) = named.filter(|_| workers.is_empty()) {
-            return worker_registry
-                .get_all()
-                .into_iter()
-                .filter(|worker| Self::serves_program_alias(worker.as_ref(), model))
-                .collect();
+        if kv_program {
+            workers.retain(|worker| worker.worker_type() == WorkerType::Regular);
         }
         workers
     }

@@ -114,9 +114,7 @@ impl Router {
     fn eligible_program_worker(worker: &dyn Worker, registry_model: Option<&str>) -> bool {
         worker.worker_type() == WorkerType::Regular
             && worker.is_available()
-            && registry_model.is_none_or(|model| {
-                worker.model_id() == model || Self::serves_program_alias(worker, model)
-            })
+            && registry_model.is_none_or(|model| worker.model_id() == model)
     }
 
     pub(super) fn available_workers(&self, model_id: Option<&str>) -> Vec<Arc<dyn Worker>> {

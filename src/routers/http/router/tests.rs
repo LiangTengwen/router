@@ -6604,16 +6604,23 @@ fn program_rank_must_match_the_registered_model_and_role() {
                     ("served_model_aliases".into(), "alias".into()),
                 ]),
             )));
-        let pool = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}alias");
+        let exact = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}base");
+        let alias = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}alias");
         for kv_program in [false, true] {
             let workers =
-                Router::workers_for_program_model_pool(&router.worker_registry, &pool, kv_program);
-            assert_eq!(workers.len(), usize::from(regular && kv_program));
+                Router::workers_for_program_model_pool(&router.worker_registry, &exact, kv_program);
+            assert_eq!(workers.len(), usize::from(regular || !kv_program));
+            assert!(Router::workers_for_program_model_pool(
+                &router.worker_registry,
+                &alias,
+                kv_program
+            )
+            .is_empty());
         }
         for model in ["base", "alias", "other"] {
             assert_eq!(
                 router.program_worker(url, Some(model)).is_some(),
-                regular && model != "other"
+                regular && model == "base"
             );
         }
     }
