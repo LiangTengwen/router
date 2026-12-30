@@ -113,6 +113,54 @@ impl CompletionOutputObserver {
     }
 }
 
+/// Observe the protocol outcome of a Chat Completions SSE body. Use the same
+/// bounded event framing as output observation and leave forwarding to the caller.
+pub(super) struct OpenAiSseOutcome {
+    events: CompletionOutputObserver,
+    saw_done: bool,
+}
+
+impl OpenAiSseOutcome {
+    pub(super) fn new() -> Self {
+        Self {
+            events: CompletionOutputObserver::new(false),
+            saw_done: false,
+        }
+    }
+
+    pub(super) fn observe_chunk(&mut self, chunk: &[u8]) {
+        self.observe(Some(chunk));
+    }
+
+    pub(super) fn finish(mut self) -> bool {
+        // A wire error or an event exceeding the observation bound stopped
+        // the observer before EOF, so it cannot certify this stream.
+        if self.events.stopped {
+            return false;
+        }
+        self.observe(None);
+        self.saw_done
+    }
+
+    fn observe(&mut self, chunk: Option<&[u8]>) {
+        self.events.observe_with(chunk, |event_type, data| {
+            if event_type == Some(b"error".as_slice()) || event_type == Some(b"abort".as_slice()) {
+                self.saw_done = false;
+                return ControlFlow::Break(false);
+            }
+            if data.trim_ascii() == b"[DONE]" {
+                self.saw_done = true;
+            } else if serde_json::from_slice::<Value>(data)
+                .is_ok_and(|value| super::response_usage::is_failed_response(&value))
+            {
+                self.saw_done = false;
+                return ControlFlow::Break(false);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+}
+
 fn inspect_event(
     event: &[u8],
     predicate: impl FnOnce(Option<&[u8]>, &[u8]) -> ControlFlow<bool>,
